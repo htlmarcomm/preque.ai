@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { BrowserRouter, Routes, Route, NavLink } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, NavLink, Navigate } from 'react-router-dom'
 import { Database, FolderOpen, History, Zap, Archive, Briefcase, Search, Users, LogOut, Layers, Presentation, ExternalLink } from 'lucide-react'
 import FillForm from './pages/FillForm'
 import CompanyDB from './pages/CompanyDB'
@@ -106,6 +106,8 @@ export default function App() {
             <Route path="/unified" element={<UnifiedProjects />} />
             <Route path="/projects" element={<ProjectHistory />} />
             <Route path="/search" element={<DocumentSearch />} />
+            {/* Any address the app has no screen for (/login after a session expires, an old bookmark) lands on Fill Form */}
+            <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </main>
       </div>
