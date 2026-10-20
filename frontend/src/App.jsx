@@ -1,11 +1,10 @@
 import { useEffect, useState } from 'react'
 import { BrowserRouter, Routes, Route, NavLink } from 'react-router-dom'
-import { Database, FileText, FolderOpen, History, Zap, Archive, Briefcase, Search, Users, LogOut, Layers, Presentation, ExternalLink } from 'lucide-react'
+import { Database, FolderOpen, History, Zap, Archive, Briefcase, Search, Users, LogOut, Layers, Presentation, ExternalLink } from 'lucide-react'
 import FillForm from './pages/FillForm'
 import CompanyDB from './pages/CompanyDB'
 import FormHistory from './pages/FormHistory'
 import ProjectFiles from './pages/ProjectFiles'
-import Documents from './pages/Documents'
 import Workspace from './pages/Workspace'
 import DocumentSearch from './pages/DocumentSearch'
 import SubContractors from './pages/SubContractors'
@@ -14,13 +13,7 @@ import UnifiedProjects from './pages/UnifiedProjects'
 import Login from './pages/Login'
 import { authApi, getToken, clearToken } from './lib/api'
 
-// FIX: this page/route was missing entirely -- Documents.jsx is the only UI
-// that creates ProjectFile rows with source_module="document" (via
-// POST /api/documents/upload), which is what get_doc_checklist() in
-// forms.py matches against to build the "Documents to attach" checklist on
-// every filled form. Without a route to it, that checklist could only ever
-// grow via the one-time /api/documents/seed list -- there was no way for a
-// user to add a newly-obtained certificate to it at all.
+// The Documents tab was removed from the menu: Fill Form builds each form's documents folder from the File Cabinet.
 // The deck platform is a separate app (own login). The button just opens it.
 const DECK_APP_URL = import.meta.env.VITE_DECK_APP_URL || 'https://htl-deck-app.vercel.app'
 
@@ -29,7 +22,6 @@ const navItems = [
   { to: '/history',   icon: History,    label: 'History'      },
   { to: '/company',   icon: Database,   label: 'Company Data' },
   { to: '/files',     icon: Archive,    label: 'File Cabinet' },
-  { to: '/documents', icon: FileText,   label: 'Documents'    },
   { to: '/workspaces',icon: Briefcase,  label: 'Workspaces'   },
   { to: '/subcontractors', icon: Users, label: 'Subcontractors' },
   { to: '/unified', icon: Layers, label: 'Unified Projects' },
@@ -109,7 +101,6 @@ export default function App() {
             <Route path="/history" element={<FormHistory />} />
             <Route path="/company" element={<CompanyDB />} />
             <Route path="/files" element={<ProjectFiles />} />
-            <Route path="/documents" element={<Documents />} />
             <Route path="/workspaces" element={<Workspace />} />
             <Route path="/subcontractors" element={<SubContractors />} />
             <Route path="/unified" element={<UnifiedProjects />} />
