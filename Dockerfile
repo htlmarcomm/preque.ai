@@ -67,8 +67,13 @@ RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
 USER appuser
 ENV HOME=/home/appuser
 
-EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD curl -f http://127.0.0.1:8000/api/health || exit 1
+# Download the search model into the image now, so a cold start does not spend minutes fetching it.
+RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Cloud Run (and most PaaS hosts) tell the app which port to listen on through $PORT; 8000 otherwise.
+ENV PORT=8000
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -f http://127.0.0.1:${PORT}/api/health || exit 1
+
+CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT}"]
