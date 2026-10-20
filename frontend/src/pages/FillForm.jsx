@@ -400,7 +400,22 @@ export default function FillForm() {
         setActivePendingIndex(prev => prev + 1)
       }
     } catch (e) {
-      setError(e.response?.data?.detail || e.message || 'Failed to fill table.')
+      const detail = e.response?.data?.detail
+      if (e.response?.status === 404 && typeof detail === 'string' && detail.startsWith('No pending')) {
+        // This table was already filled (an earlier confirm went through, or the screen kept an old copy
+        // of the list). Nothing is wrong: refresh what was filled and move on to the next table.
+        try {
+          const freshResult = await formsApi.get(result.form_id)
+          setResult(prev => ({ ...prev, filled_data: freshResult.data.filled_data }))
+        } catch { /* the review step reloads it anyway */ }
+        if (activePendingIndex === pendingTables.length - 1) {
+          setStep(pendingTables.length > 0 ? 3 : 2)
+        } else {
+          setActivePendingIndex(prev => prev + 1)
+        }
+      } else {
+        setError(detail || e.message || 'Failed to fill table.')
+      }
     } finally {
       setPickerSubmitting(false)
     }
