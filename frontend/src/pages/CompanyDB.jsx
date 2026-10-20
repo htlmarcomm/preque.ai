@@ -5,7 +5,7 @@ import { companyApi, projectDataApi } from '../lib/api'
 
 export default function CompanyDB() {
   const [searchParams] = useSearchParams()
-  const [activeTab, setActiveTab] = useState(searchParams.get('tab') || 'Fields') // 'Fields' | 'Financials' | 'Project References' | 'Project Details'
+  const [activeTab, setActiveTab] = useState(['Fields', 'Financials', 'Project References'].includes(searchParams.get('tab')) ? searchParams.get('tab') : 'Fields') // 'Fields' | 'Financials' | 'Project References'
   
   // Fields state
   const [fields, setFields] = useState([])
@@ -411,11 +411,6 @@ export default function CompanyDB() {
           className={`pb-3 text-sm font-medium border-b-2 flex items-center gap-2 transition-colors ${activeTab === 'Project References' ? 'border-brand-600 text-brand-600' : 'border-transparent text-gray-500 hover:text-gray-700'}`}>
           <Briefcase size={16} /> Project References
         </button>
-        <button 
-          onClick={() => { setActiveTab('Project Details'); setSearch(''); }}
-          className={`pb-3 text-sm font-medium border-b-2 flex items-center gap-2 transition-colors ${activeTab === 'Project Details' ? 'border-brand-600 text-brand-600' : 'border-transparent text-gray-500 hover:text-gray-700'}`}>
-          <Database size={16} /> Project Details
-        </button>
       </div>
 
       <div className="flex-1 overflow-auto min-h-0 pb-12 pr-2">
@@ -804,149 +799,6 @@ export default function CompanyDB() {
             )}
           </>
         )
-      )}
-      {/* PROJECT DETAILS TAB */}
-      {activeTab === 'Project Details' && (
-        <div className="space-y-6">
-          {/* Upload Section */}
-          <div className="flex gap-4 items-center bg-gray-50 p-4 rounded-xl border border-gray-100">
-            <label className={`btn-primary ${pdUploading ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'}`}>
-              {pdUploading ? <Loader2 size={15} className="animate-spin" /> : <Upload size={15} />}
-              {pdUploading ? 'Uploading...' : 'Upload Excel File'}
-              <input type="file" className="hidden" accept=".xlsx,.xls" onChange={handlePdImport} disabled={pdUploading} />
-            </label>
-            {pdUploadResult && (
-              <div className={`text-sm flex-1 ${pdUploadResult.startsWith('Error') ? 'text-red-600' : 'text-green-600'}`}>
-                {pdUploadResult}
-              </div>
-            )}
-          </div>
-
-          {pdFiles.length === 0 ? (
-            <div className="card p-16 text-center">
-              <Database size={40} className="text-gray-200 mx-auto mb-4" />
-              <p className="font-medium text-gray-700">No project files uploaded yet</p>
-              <p className="text-sm text-gray-400 mt-1">Upload an Excel file to get started</p>
-            </div>
-          ) : (
-            <>
-              {/* File Tabs */}
-              <div className="flex gap-2 overflow-x-auto pb-2">
-                {pdFiles.map(f => (
-                  <button 
-                    key={f.source_file}
-                    onClick={() => handlePdFileClick(f)}
-                    title={f.source_file}
-                    className={`flex items-center gap-2 px-4 py-2 rounded-full text-sm whitespace-nowrap transition-colors ${pdActiveFile === f.source_file ? 'bg-gray-900 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
-                  >
-                    <span className="max-w-[150px] truncate">{f.source_file}</span>
-                    <span className={`text-[10px] px-1.5 py-0.5 rounded-full ${pdActiveFile === f.source_file ? 'bg-gray-700 text-gray-300' : 'bg-gray-200 text-gray-500'}`}>
-                      {f.total_rows}
-                    </span>
-                  </button>
-                ))}
-              </div>
-
-              {/* Sheet Tabs */}
-              {pdActiveFile && pdFiles.find(f => f.source_file === pdActiveFile)?.sheets.length > 1 && (
-                <div className="flex gap-2 overflow-x-auto pb-2 ml-4 border-l-2 border-gray-200 pl-4">
-                  {pdFiles.find(f => f.source_file === pdActiveFile)?.sheets.map(s => (
-                    <button 
-                      key={s.source_sheet}
-                      onClick={() => handlePdSheetClick(s.source_sheet)}
-                      title={s.source_sheet}
-                      className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm whitespace-nowrap transition-colors ${pdActiveSheet === s.source_sheet ? 'bg-brand-50 text-brand-700 border border-brand-200' : 'bg-white text-gray-500 border border-gray-200 hover:bg-gray-50'}`}
-                    >
-                      <span className="max-w-[200px] truncate">{s.source_sheet}</span>
-                      <span className="text-[10px] bg-gray-100 px-1.5 py-0.5 rounded-full text-gray-500">
-                        {s.row_count}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {/* Filter Bar */}
-              <div className="flex gap-3 flex-wrap items-center bg-white p-3 rounded-xl border border-gray-200">
-                <div className="relative flex-1 min-w-[200px] max-w-xs">
-                  <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-                  <input className="input w-full pl-9 text-sm" placeholder="Search this sheet..."
-                    value={pdSearch} onChange={e => { setPdSearch(e.target.value); setPdPage(1); }} />
-                </div>
-                
-                {pdFilters.map(filter => (
-                  <div key={filter.key} className="flex items-center gap-2">
-                    <span className="text-xs font-medium text-gray-500">{filter.display_label}:</span>
-                    <select 
-                      className="input text-sm py-1.5 min-w-[120px] max-w-[200px]" 
-                      value={pdActiveFilterValues[`filter_${filter.key}`] || ''} 
-                      onChange={e => {
-                        setPdActiveFilterValues(prev => ({...prev, [`filter_${filter.key}`]: e.target.value}));
-                        setPdPage(1);
-                      }}
-                    >
-                      <option value="">All</option>
-                      {filter.values.map(v => <option key={v} value={v}>{v}</option>)}
-                    </select>
-                  </div>
-                ))}
-              </div>
-
-              {/* Data Table */}
-              <div className="card overflow-x-auto min-h-[300px] relative">
-                {pdLoadingRecords && (
-                  <div className="absolute inset-0 bg-white/50 flex items-center justify-center z-10">
-                    <Loader2 size={30} className="animate-spin text-brand-500" />
-                  </div>
-                )}
-                
-                {pdRecords?.records?.length === 0 ? (
-                  <div className="p-12 text-center text-gray-500">No records found matching criteria</div>
-                ) : (
-                  <table className="w-full text-sm text-left">
-                    <thead className="bg-gray-50 border-b border-gray-100 text-xs text-gray-500 uppercase tracking-wider">
-                      <tr>
-                        {pdRecords?.columns?.map(c => (
-                          <th key={c.key} className="px-4 py-3 font-medium whitespace-nowrap">{c.display_label}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-100">
-                      {pdRecords?.records?.map(r => (
-                        <tr key={r.id} className="hover:bg-gray-50">
-                          {pdRecords?.columns?.map(c => (
-                            <td key={c.key} className="px-4 py-3 whitespace-nowrap">
-                              {r.data[c.key] ? <span className="text-gray-900">{r.data[c.key]}</span> : <span className="text-gray-300">—</span>}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-              </div>
-
-              {/* Pagination */}
-              {pdRecordsTotal > 0 && (
-                <div className="flex items-center justify-between text-sm text-gray-500 px-2">
-                  <div>Showing page {pdPage} of {Math.ceil(pdRecordsTotal / 50)}</div>
-                  <div className="flex gap-2">
-                    <button 
-                      disabled={pdPage <= 1} 
-                      onClick={() => setPdPage(p => p - 1)}
-                      className="px-3 py-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 disabled:opacity-50"
-                    >Previous</button>
-                    <button 
-                      disabled={pdPage >= Math.ceil(pdRecordsTotal / 50)} 
-                      onClick={() => setPdPage(p => p + 1)}
-                      className="px-3 py-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 disabled:opacity-50"
-                    >Next</button>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-        </div>
       )}
       </div>
     </div>
