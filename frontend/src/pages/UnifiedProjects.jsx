@@ -130,14 +130,14 @@ export default function UnifiedProjects() {
             <tr>
               <th className="p-3 w-8"><input type="checkbox" checked={pageAllPicked} onChange={togglePage} /></th>
               <th className="p-3">Project</th><th className="p-3">Client</th><th className="p-3">Sector</th>
-              <th className="p-3">City</th><th className="p-3">Scope</th><th className="p-3 text-right">Area (sq ft)</th>
+              <th className="p-3">City</th><th className="p-3">Scope</th><th className="p-3 text-right">Area (sq ft)</th><th className="p-3">Capacity</th><th className="p-3">Type</th>
               <th className="p-3 text-right">Value</th><th className="p-3">Year</th><th className="p-3">Status</th>
               <th className="p-3">PMC</th><th className="p-3">Deck</th>
             </tr>
           </thead>
           <tbody>
-            {loading && <tr><td colSpan={12} className="p-8 text-center text-gray-400"><Loader2 className="animate-spin inline" /></td></tr>}
-            {!loading && items.length === 0 && <tr><td colSpan={12} className="p-8 text-center text-gray-400">No projects match.</td></tr>}
+            {loading && <tr><td colSpan={14} className="p-8 text-center text-gray-400"><Loader2 className="animate-spin inline" /></td></tr>}
+            {!loading && items.length === 0 && <tr><td colSpan={14} className="p-8 text-center text-gray-400">No projects match.</td></tr>}
             {!loading && items.map((p) => (
               <tr key={p.id} className="border-t border-gray-100 hover:bg-gray-50" title={(p.sources || []).map((s) => `${s.file} / ${s.sheet}`).join('\n')}>
                 <td className="p-3"><input type="checkbox" checked={picked.has(p.id)} onChange={() => togglePick(p.id)} /></td>
@@ -147,6 +147,8 @@ export default function UnifiedProjects() {
                 <td className="p-3">{p.city || '—'}</td>
                 <td className="p-3">{p.scope || '—'}</td>
                 <td className="p-3 text-right tabular-nums">{fmtArea(p.area_sqft)}</td>
+                <td className="p-3">{p.capacity || '—'}</td>
+                <td className="p-3">{p.project_type || '—'}</td>
                 <td className="p-3 text-right tabular-nums">{fmtCr(p.value_cr)}</td>
                 <td className="p-3">{p.year || '—'}</td>
                 <td className="p-3">{p.status}</td>

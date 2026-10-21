@@ -16,7 +16,7 @@ router = APIRouter()
 COLUMNS = ["id", "project_name", "client_name", "third_party", "sector", "scope", "city", "location", "area_sqft",
            "value_cr", "start_date", "end_date", "year", "status", "pmc", "consultant", "architect", "manager",
            "contact_name", "contact_designation", "contact_email", "contact_phone", "description", "record_level",
-           "sources", "selected_for_deck"]
+           "capacity", "project_type", "remarks", "register_name", "sources", "selected_for_deck"]
 
 
 def _row(p):

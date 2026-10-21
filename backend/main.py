@@ -20,27 +20,9 @@ Base.metadata.create_all(bind=engine)
 # is tried independently and a "duplicate column" failure is silently ignored,
 # so this is idempotent and safe to run on every startup.
 def _migrate_project_reference_columns():
-    from sqlalchemy import text
     from models.database import IS_SQLITE
-    # SQLite has no "ADD COLUMN IF NOT EXISTS"; Postgres has it, and aborts the whole transaction
-    # when a statement fails, so each statement is committed (or rolled back) on its own.
-    ddls = [
-        ("project_references", "area_sqft_numeric", "FLOAT"),
-        ("project_references", "project_value_cr", "FLOAT"),
-        ("project_references", "third_party", "VARCHAR(200)"),
-        ("project_references", "notes", "TEXT"),
-        ("filled_forms", "row_inserts", "JSON"),
-    ]
-    with engine.connect() as conn:
-        for table, col, typ in ddls:
-            try:
-                if IS_SQLITE:
-                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {typ}"))
-                else:
-                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {typ}"))
-                conn.commit()
-            except Exception:
-                conn.rollback()  # column already exists (SQLite)
+    from models.migrations import add_missing_columns
+    add_missing_columns(engine, IS_SQLITE)
 
 _migrate_project_reference_columns()
 

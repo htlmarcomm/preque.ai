@@ -472,9 +472,51 @@ def build_records():
     return out, stats
 
 
+def apply_bira_master(out):
+    """Overlay the BIRA master sheet on the built records: every sheet row either updates the project it describes
+    (all its non-empty fields win) or is added as a new project. Nothing in the sheet is dropped."""
+    from services import bira_master as bm
+    path = os.path.join(DATA_DIR, bm.SOURCE_LABEL)
+    if not os.path.exists(path):
+        return {"bira_updated": 0, "bira_new": 0}
+    master = bm.load_master(path)
+    existing = [r if r.get("record_level") == "project" else {} for r in out]
+    pairs = bm.match(master, existing)
+    updated = new = 0
+    for m in master:
+        hit = pairs.get(m["row"])
+        src = {"file": bm.SOURCE_LABEL, "sheet": "Master", "row": m["row"]}
+        if hit:
+            r = out[hit[0]]
+            if norm(r.get("project_name")) != norm(m["project_name"]):
+                r["register_name"] = r.get("project_name")
+            updated += 1
+        else:
+            r = {f: None for f in FILL_FIELDS}
+            r.update(record_level="project", sources=[], dedupe_key=f"bira|{m['row']}|{norm(m['project_name'])}")
+            out.append(r)
+            new += 1
+        r["project_name"] = m["project_name"]
+        r["sector"] = norm_sector(m["sector"]) if m["sector"] else r.get("sector")
+        if m["sector"]:
+            r["sector_raw"] = m["sector"]
+        for k in ("area_sqft", "capacity", "location", "scope", "project_type", "value_cr", "remarks"):
+            if m[k] not in (None, ""):
+                r[k] = m[k]
+        if m["city"]:
+            r["city"] = m["city"]
+        if m["remarks"]:
+            r["status"] = "New Win" if "new" in m["remarks"].lower() else "Ongoing" if "ongoing" in m["remarks"].lower() else r.get("status")
+        r["sources"] = list(r.get("sources") or []) + [src]
+        if not r.get("status"):
+            r["status"] = "Unknown"
+    return {"bira_updated": updated, "bira_new": new}
+
+
 def rebuild(db):
     from models.database import UnifiedProject
     out, stats = build_records()
+    stats.update(apply_bira_master(out))
     keep = {p.dedupe_key for p in db.query(UnifiedProject).filter(UnifiedProject.selected_for_deck.is_(True)).all()}
     db.query(UnifiedProject).delete()
     for r in out:

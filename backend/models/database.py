@@ -247,5 +247,9 @@ class UnifiedProject(Base):
     record_level = Column(String(20), default="project", index=True)  # project | client_rollup
     sources = Column(JSON)                            # [{"file":..., "sheet":...}]
     dedupe_key = Column(String(500), index=True)
+    capacity = Column(String(100))                    # "10 MW", "42.8 MW": projects sized by power, not floor area
+    project_type = Column(String(100))                # e.g. "Basebuild"
+    remarks = Column(String(100))                     # "New Win" / "Ongoing" as written in the master sheet
+    register_name = Column(String(400))               # the register's own name for the project, kept when the master sheet renames it
     selected_for_deck = Column(Boolean, default=False, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
