@@ -1,6 +1,12 @@
 # Never bake real secrets or an entire pre-built venv into the image.
 backend/.env
 backend/venv/
+backend/.venv/
+backend/*.db
+backend/*.db.*
+backend/*.bak*
+.github/
+.claude/
 backend/__pycache__/
 backend/**/__pycache__/
 backend/preque.db

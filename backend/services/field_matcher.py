@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import re
 from typing import Optional, List, Dict
 from dataclasses import dataclass
@@ -43,13 +44,15 @@ BUILTIN_SYNONYMS = {
 
 
 class FieldMatcher:
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, fields=None):
         self.db = db
         
         # Note: CompanyField now also includes learned answers (category="Learned", confidence="learned").
         # Fuzzy alias matching will therefore match against previously-learned field labels.
         # This is a feature improvement, not a bug.
-        self.fields = self.db.query(CompanyField).all()
+        # `fields` lets a form fill pass the list already scoped to its contact person
+        # (services/contacts.py); some of those are detached copies, not DB rows.
+        self.fields = fields if fields is not None else self.db.query(CompanyField).all()
         self.index = {}  # normalized_alias_or_label -> CompanyField
         
         for field in self.fields:
@@ -95,7 +98,8 @@ class FieldMatcher:
         if best_score >= threshold and best_field:
             # Increment usage count
             best_field.usage_count = (best_field.usage_count or 0) + 1
-            self.db.commit()
+            if getattr(best_field, "id", None) and not isinstance(best_field, SimpleNamespace):
+                self.db.commit()
             
             return MatchResult(
                 field_key=best_field.field_key,

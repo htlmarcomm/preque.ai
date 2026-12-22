@@ -31,11 +31,76 @@ def detect_header_row(ws, max_scan_rows=10):
             return i
     return 0
 
+def _delete_file_data(db: Session, source_file: str) -> int:
+    """Remove every row and sheet imported from one Excel file."""
+    n = db.query(ProjectDataRecord).filter(ProjectDataRecord.source_file == source_file).delete(synchronize_session=False)
+    db.query(ProjectDataSheet).filter(ProjectDataSheet.source_file == source_file).delete(synchronize_session=False)
+    db.commit()
+    return n
+
+
+def _sheet_names(data_or_path):
+    try:
+        src = io.BytesIO(data_or_path) if isinstance(data_or_path, (bytes, bytearray)) else data_or_path
+        wb = openpyxl.load_workbook(src, read_only=True)
+        names = {n.strip().lower() for n in wb.sheetnames}
+        wb.close()
+        return names
+    except Exception:
+        return set()
+
+
+def _refresh_unified_projects(db: Session, filename: str, contents: bytes) -> dict:
+    """Keep the Fill Form project picker (Unified Projects, built from backend/data_sources/) on the
+    latest upload: when an uploaded workbook is a newer copy of one already in data_sources/ (same
+    file name, or it holds all of that workbook's sheets), the newer copy takes its place -- the older
+    one is moved to data_sources/_replaced/, never deleted -- and the picker is rebuilt."""
+    import shutil
+    from services import unified_projects as up
+    try:
+        new_sheets = _sheet_names(contents)
+        if not new_sheets:
+            return {"updated": False}
+        name = sanitize_filename(filename)
+        replaced = []
+        for p in up.extra_sources():
+            base = os.path.basename(p)
+            old_sheets = _sheet_names(p)
+            same = base.lower() == name.lower() or (len(old_sheets) >= 3 and old_sheets <= new_sheets)
+            if same:
+                bak = os.path.join(up.DATA_DIR, "_replaced")
+                os.makedirs(bak, exist_ok=True)
+                shutil.move(p, os.path.join(bak, f"{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{base}"))
+                replaced.append(base)
+        if not replaced:
+            return {"updated": False}            # not a copy of a picker workbook: the picker is unchanged
+        with open(os.path.join(up.DATA_DIR, name), "wb") as f:
+            f.write(contents)
+        stats = up.rebuild(db)
+        return {"updated": True, "replaced": replaced, "projects": stats.get("unified_rows")}
+    except Exception as e:                       # the Project History upload itself has already succeeded
+        db.rollback()
+        print(f"[Project data] could not refresh Unified Projects: {e}")
+        return {"updated": False, "error": str(e)}
+
+
 @router.post("/import")
-async def import_project_data(file: UploadFile = File(...), db: Session = Depends(get_db)):
+async def import_project_data(file: UploadFile = File(...), replace: bool = Query(False),
+                              db: Session = Depends(get_db)):
+    """Read every sheet of a project Excel into Project Data (each sheet's header row is found
+    automatically; each row becomes one project record).
+
+    replace=true: an Excel with the same file name was uploaded before -> its old rows are removed
+    first, so a modified copy doesn't leave stale or doubled projects behind. Without it, rows are
+    added and rows that are already there unchanged are skipped.
+    """
     contents = await file.read()
     enforce_upload_size(len(contents))
-    wb = openpyxl.load_workbook(io.BytesIO(contents), data_only=True)
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(contents), data_only=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="This file could not be read as an Excel workbook (.xlsx).")
+    rows_replaced = _delete_file_data(db, file.filename) if replace else 0
     
     upload_dir = "uploads/project_data_imports"
     os.makedirs(upload_dir, exist_ok=True)
@@ -103,8 +168,8 @@ async def import_project_data(file: UploadFile = File(...), db: Session = Depend
                     db.refresh(sheet_record)
                 continue
             
-            # Process data row
-            if not any(cell is not None and str(cell).strip() != "" for cell in row):
+            # Process data row (a row with a single value -- a serial number, a sub-heading -- is no project)
+            if sum(1 for cell in row if cell is not None and str(cell).strip() != "") < 2:
                 continue
                 
             row_data = {}
@@ -178,12 +243,16 @@ async def import_project_data(file: UploadFile = File(...), db: Session = Depend
         
     db.commit()
     
+    unified = _refresh_unified_projects(db, file.filename, contents)
+
     total_cols = db.query(ProjectDataColumn).count()
     return {
+        "unified_projects": unified,
         "file": source_file,
         "sheets_processed": sheets_processed,
         "rows_ingested": rows_ingested,
         "rows_skipped_duplicate": rows_skipped_duplicate,
+        "rows_replaced": rows_replaced,
         "new_columns_learned": list(set(new_columns_learned)),
         "total_columns_now": total_cols
     }
@@ -211,6 +280,117 @@ def get_files(db: Session = Depends(get_db)):
         
     return list(file_map.values())
 
+@router.delete("/files/{source_file}")
+def delete_file(source_file: str, db: Session = Depends(get_db)):
+    """Remove an uploaded Excel's projects (all its sheets)."""
+    if not db.query(ProjectDataSheet).filter(ProjectDataSheet.source_file == source_file).first():
+        raise HTTPException(status_code=404, detail="File not found")
+    return {"deleted_rows": _delete_file_data(db, source_file)}
+
+
+# ── Which sheet to suggest for a PQ's project table ──────────────────────────────────────────
+# (heading pattern, sheet-name pattern) per industry. Order matters: "hospital" before "hospitality"
+# is avoided by word boundaries.
+SECTORS = [
+    ("Data Centres", r"data\s*cent(er|re)s?|\bdc\b|hyperscale|colocation", r"data\s*cent"),
+    ("BFSI", r"\bbfsi\b|\bbank|financial\s+(services|institution)|insurance|\bnbfc\b", r"bfsi|bank"),
+    ("Hospitals", r"\bhospitals?\b|health\s*care|healthcare|medical|clinic", r"^hospitals?\b|healthcare"),
+    ("Hospitality", r"hospitality|\bhotels?\b|resort|\bf\s*&\s*b\b", r"hospitality|hotel"),
+    ("Pharma", r"pharma|biotech|life\s*sciences?|laborator", r"pharma|biotech"),
+    ("Industrial", r"industrial|manufactur|factory|factories|\bplants?\b", r"industrial|manufactur"),
+    ("Warehousing", r"warehous|logistic", r"logistic|warehous"),
+    ("Residential", r"residential|housing|apartment|villa", r"residential"),
+    ("Education", r"education|school|college|universit|institut|campus", r"education"),
+    ("Government", r"government|govt|\bpsu\b|public\s+sector|infrastructure|\bmetro\b|airport|railway", r"govern|govt"),
+    ("Commercial", r"commercial|office|corporate|\bgcc\b|\bcre\b|co-?working|\bit\s*(park|campus)?\b|tech\s*park", r"^cre$|commercial|corporate"),
+]
+ONGOING_RE = re.compile(r"on-?going|current(ly)?|in\s+progress|under\s+(execution|construction)|running|present", re.I)
+COMPLETED_RE = re.compile(r"complet|executed|past|done|finished|handed\s+over|previous|last\s+\d+\s+years", re.I)
+STATUS_MATCH = {"Ongoing": ("ongoing", "on going", "in progress", "wip"),
+                "Completed": ("completed", "closed", "complete", "handed over", "done")}
+
+
+def _status_key(columns):
+    for col in columns or []:
+        label = (col.get("display_label") or col.get("key") or "") if isinstance(col, dict) else str(col)
+        if "status" in label.lower():
+            return col.get("key") if isinstance(col, dict) else col
+    return None
+
+
+def _status_matches(value, wanted):
+    v = str(value or "").strip().lower()
+    return bool(v) and any(w in v for w in STATUS_MATCH.get(wanted, ()))
+
+
+@router.get("/suggest-sheet")
+def suggest_sheet(text: str = "", sector: str = "", status: str = "", db: Session = Depends(get_db)):
+    """The sheet to open first for a PQ project table, from its heading.
+
+    A table about one industry ("Hospital projects", "Data centre experience") opens that industry's
+    sheet of the projects workbook (the one with per-industry sheets, e.g. HTL Projects Automation);
+    an ongoing-projects table lists Ongoing projects first (and, with no industry named, opens the
+    sheet with the most ongoing projects). Anything else opens the workbook's master sheet.
+    """
+    sheets = db.query(ProjectDataSheet).all()
+    usable = [s for s in sheets if len(s.column_order or []) >= 5 and (s.row_count or 0) > 1
+              and not re.search(r"log\b|pq\s*form|client\s*ref|retired|\(reti", s.source_sheet or "", re.I)]
+    if not usable:
+        return {"source_file": None, "source_sheet": None}
+    hay = f"{text or ''} {sector or ''}"
+
+    want = None
+    if (status or "").lower().startswith("ongoing") or ONGOING_RE.search(text or ""):
+        want = "Ongoing"
+    elif (status or "").lower().startswith("complet") or COMPLETED_RE.search(text or ""):
+        want = "Completed"
+
+    # the workbook that has industry sheets: prefer "Automation" in its name, then the one with the most
+    def sector_sheets(file_name):
+        return sum(1 for _, _, sp in SECTORS for s in usable if s.source_file == file_name and re.search(sp, s.source_sheet, re.I))
+    files = sorted({s.source_file for s in usable},
+                   key=lambda f: ("automation" not in f.lower(), -sector_sheets(f), f))
+    main_file = files[0]
+
+    found_sector, pick, reason = None, None, ""
+    for name, heading_rx, sheet_rx in SECTORS:
+        if re.search(heading_rx, hay, re.I):
+            found_sector = name
+            matches = [s for s in usable if re.search(sheet_rx, s.source_sheet.strip(), re.I)]
+            matches.sort(key=lambda s: (s.source_file != main_file, -(s.row_count or 0)))
+            if matches:
+                pick = matches[0]
+                reason = f"{name} projects"
+            break
+
+    if pick is None and want == "Ongoing":
+        best, best_n = None, 0
+        for s in [x for x in usable if x.source_file == main_file]:
+            key = _status_key(s.column_order)
+            if not key:
+                continue
+            n = sum(1 for (d,) in db.query(ProjectDataRecord.data).filter(
+                ProjectDataRecord.source_file == s.source_file, ProjectDataRecord.source_sheet == s.source_sheet)
+                if _status_matches((d or {}).get(key), "Ongoing"))
+            if n > best_n:
+                best, best_n = s, n
+        if best:
+            pick, reason = best, f"the sheet with the most ongoing projects ({best_n})"
+
+    if pick is None:
+        master = [s for s in usable if s.source_file == main_file and re.search(r"master|consolidated|all\s+projects", s.source_sheet, re.I)]
+        pool = master or [s for s in usable if s.source_file == main_file]
+        pick = max(pool, key=lambda s: s.row_count or 0)
+        reason = "all projects"
+
+    key = _status_key(pick.column_order)
+    return {
+        "source_file": pick.source_file, "source_sheet": pick.source_sheet,
+        "sector": found_sector, "prefer_status": want if key else None, "status_key": key,
+        "reason": reason + (f", {want.lower()} first" if want and key else ""),
+    }
+
+
 @router.get("/files/{source_file}/sheets/{source_sheet}/records")
 def get_sheet_records(
     source_file: str,
@@ -219,6 +399,8 @@ def get_sheet_records(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
     search: str = None,
+    prefer_status: str = None,
+    status_key: str = None,
     db: Session = Depends(get_db)
 ):
     query = db.query(ProjectDataRecord).filter(
@@ -236,7 +418,13 @@ def get_sheet_records(
             query = query.filter(func.json_extract(ProjectDataRecord.data, f'$."{col_key}"') == val)
             
     total = query.count()
-    records = query.order_by(ProjectDataRecord.row_number).offset((page - 1) * page_size).limit(page_size).all()
+    if prefer_status and status_key:
+        # projects with the wanted status (e.g. Ongoing) first, then the rest, each in sheet order
+        everything = query.order_by(ProjectDataRecord.row_number).all()
+        everything.sort(key=lambda r: not _status_matches((r.data or {}).get(status_key), prefer_status))
+        records = everything[(page - 1) * page_size: page * page_size]
+    else:
+        records = query.order_by(ProjectDataRecord.row_number).offset((page - 1) * page_size).limit(page_size).all()
     
     sheet = db.query(ProjectDataSheet).filter(
         ProjectDataSheet.source_file == source_file,

@@ -85,7 +85,7 @@ export default function UnifiedProjects() {
           <button onClick={() => unifiedProjectsApi.export(picked.size ? [...picked] : null)} className="btn-secondary">
             <Download size={15} /> Export {picked.size ? `${picked.size} to` : 'all to'} Excel
           </button>
-          <button onClick={rebuild} disabled={rebuilding} className="btn-secondary">
+          <button data-admin-only onClick={rebuild} disabled={rebuilding} className="btn-secondary">
             {rebuilding ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />} Rebuild
           </button>
         </div>

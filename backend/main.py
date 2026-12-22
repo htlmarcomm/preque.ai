@@ -1,3 +1,4 @@
+import re
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -10,7 +11,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from routers import company_data, company_search, forms, documents, agent, project_files, workspace, google, search, subcontractors, project_data, project_picker, auth_router, unified_projects
 from models.database import engine, Base, SessionLocal, User
-from auth import require_user, client_ip, hash_password
+from auth import require_user, master_data_guard, client_ip, hash_password
 
 Base.metadata.create_all(bind=engine)
 
@@ -35,6 +36,15 @@ def _seed_unified_projects():
     try:
         if db.query(UnifiedProject).count() == 0:
             print("Unified projects:", _up.rebuild(db))
+        else:
+            # Rule: no start and no end date -> the project can't be called Ongoing; it's Unknown.
+            n = db.query(UnifiedProject).filter(UnifiedProject.status == "Ongoing",
+                                                (UnifiedProject.start_date.is_(None)) | (UnifiedProject.start_date == ""),
+                                                (UnifiedProject.end_date.is_(None)) | (UnifiedProject.end_date == "")
+                                                ).update({"status": "Unknown"}, synchronize_session=False)
+            db.commit()
+            if n:
+                print(f"Unified projects: {n} ongoing projects without dates set to Unknown")
     except Exception as e:  # never block startup on seed data
         print("Unified projects seed failed:", e)
     finally:
@@ -42,6 +52,24 @@ def _seed_unified_projects():
 
 
 _seed_unified_projects()
+
+
+def _seed_contact_sub_rows():
+    # Contact Person-1's three sub-contacts (MEP / HVAC / ALL) -- created once if missing, never
+    # overwritten, so edits made on the Company page stick. See services/contacts.py.
+    from services.contacts import ensure_sub_contact_rows
+    db = SessionLocal()
+    try:
+        added = ensure_sub_contact_rows(db)
+        if added:
+            print(f"Contact Person-1 sub-contacts: added {added} rows")
+    except Exception as e:  # never block startup on seed data
+        print("Contact sub-contact seed failed:", e)
+    finally:
+        db.close()
+
+
+_seed_contact_sub_rows()
 
 
 def _warm_search_model():
@@ -78,13 +106,63 @@ def _seed_initial_admin():
                   "are not set -- nobody will be able to log in until you set them and restart, "
                   "or create a user directly in the database.")
             return
-        db.add(User(username=username, password_hash=hash_password(password)))
+        db.add(User(username=username, password_hash=hash_password(password), role="admin"))
         db.commit()
         print(f"[auth] Seeded initial admin user '{username}'.")
     finally:
         db.close()
 
 _seed_initial_admin()
+
+
+def _assign_roles():
+    # Accounts made before roles existed have none: one of them becomes the admin (the
+    # INITIAL_ADMIN_USERNAME account, else one named "admin", else the oldest) and the rest are users.
+    db = SessionLocal()
+    try:
+        # Accounts without a role become users first and are saved, THEN one is made admin if none is:
+        # this session doesn't flush on query, so doing it the other way round reset the new admin to "user".
+        for u in db.query(User).filter((User.role.is_(None)) | (User.role == "")).all():
+            u.role = "user"
+        db.commit()
+        if db.query(User).filter(User.role == "admin").count() == 0:
+            first = (db.query(User).filter(User.username == (os.getenv("INITIAL_ADMIN_USERNAME") or "admin")).first()
+                     or db.query(User).order_by(User.id).first())
+            if first:
+                first.role = "admin"
+                db.commit()
+                print(f"[auth] '{first.username}' is the admin.")
+    except Exception as e:
+        print("[auth] Could not assign roles:", e)
+    finally:
+        db.close()
+
+_assign_roles()
+
+
+def _fix_field_names():
+    # Company Data label typos: "Years in Buniness" -> "Years in Business" (key too, so it is found
+    # by the PQ rules). Runs on every start; does nothing once fixed.
+    from models.database import CompanyField
+    db = SessionLocal()
+    try:
+        wrong = db.query(CompanyField).filter(CompanyField.field_key == "years_in_buniness").first()
+        if wrong:
+            if not db.query(CompanyField).filter(CompanyField.field_key == "years_in_business").first():
+                wrong.field_key = "years_in_business"
+            wrong.field_label = "Years in Business"
+            print("[data] Company Data field 'Years in Buniness' renamed to 'Years in Business'")
+        for f in db.query(CompanyField).all():
+            fixed = re.sub(r"\bBu(n|ss)iness\b", "Business", f.field_label or "", flags=re.I)
+            if fixed != (f.field_label or ""):
+                f.field_label = fixed
+        db.commit()
+    except Exception as e:
+        print("[data] Could not fix field names:", e)
+    finally:
+        db.close()
+
+_fix_field_names()
 
 app = FastAPI(title="PreQue Automation API", version="1.0.0")
 
@@ -120,21 +198,23 @@ app.add_middleware(
 # visitor. auth_router itself is deliberately NOT in this list: /login has
 # to be reachable without already having a token.
 api_auth = [Depends(require_user)]
+# Master data: readable by everyone, changed only by admins (auth.master_data_guard)
+master_auth = [Depends(master_data_guard)]
 
 app.include_router(auth_router.router, prefix="/api/auth", tags=["Auth"])
-app.include_router(company_data.router, prefix="/api/company", tags=["Company Data"], dependencies=api_auth)
-app.include_router(company_search.router, prefix="/api/company", tags=["Company Search"], dependencies=api_auth)
+app.include_router(company_data.router, prefix="/api/company", tags=["Company Data"], dependencies=master_auth)
+app.include_router(company_search.router, prefix="/api/company", tags=["Company Search"], dependencies=master_auth)
 app.include_router(forms.router, prefix="/api/forms", tags=["Forms"], dependencies=api_auth)
-app.include_router(documents.router, prefix="/api/documents", tags=["Documents"], dependencies=api_auth)
+app.include_router(documents.router, prefix="/api/documents", tags=["Documents"], dependencies=master_auth)
 app.include_router(agent.router, prefix="/api/agent", tags=["Agent"], dependencies=api_auth)
-app.include_router(project_files.router, prefix="/api/project-files", tags=["Project Files"], dependencies=api_auth)
+app.include_router(project_files.router, prefix="/api/project-files", tags=["Project Files"], dependencies=master_auth)
 app.include_router(workspace.router, prefix="/api/workspace", tags=["Workspace"], dependencies=api_auth)
 app.include_router(google.router, prefix="/api/google", tags=["Google Integration"], dependencies=api_auth)
 app.include_router(search.router, prefix="/api/search", tags=["Search"], dependencies=api_auth)
-app.include_router(subcontractors.router, prefix="/api/subcontractors", tags=["Subcontractors"], dependencies=api_auth)
-app.include_router(project_data.router, prefix="/api/project-data", tags=["Project Data"], dependencies=api_auth)
+app.include_router(subcontractors.router, prefix="/api/subcontractors", tags=["Subcontractors"], dependencies=master_auth)
+app.include_router(project_data.router, prefix="/api/project-data", tags=["Project Data"], dependencies=master_auth)
 app.include_router(project_picker.router, prefix="/api/project-picker", tags=["Project Picker"], dependencies=api_auth)
-app.include_router(unified_projects.router, prefix="/api/unified-projects", tags=["Unified Projects"], dependencies=api_auth)
+app.include_router(unified_projects.router, prefix="/api/unified-projects", tags=["Unified Projects"], dependencies=master_auth)
 
 # Always available, unauthenticated (registered directly on `app`, not
 # through one of the api_auth-gated routers above) -- this is what the

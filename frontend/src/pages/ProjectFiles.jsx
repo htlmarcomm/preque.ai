@@ -259,11 +259,11 @@ export default function ProjectFiles() {
             {downloadingEach ? <Loader2 size={15} className="animate-spin" /> : <Download size={15} />}
             {downloadingEach ? `Downloading ${downloadingEach.done}/${downloadingEach.total}…` : 'Download Each File'}
           </button>
-          <button onClick={() => { setShowLink(false); setShowUpload(v => !v) }}
+          <button data-admin-only onClick={() => { setShowLink(false); setShowUpload(v => !v) }}
             style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 14px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
             <Upload size={15} /> Upload File
           </button>
-          <button onClick={() => { setShowUpload(false); setShowLink(v => !v) }}
+          <button data-admin-only onClick={() => { setShowUpload(false); setShowLink(v => !v) }}
             style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 14px', background: '#fff', color: '#374151', border: '1.5px solid #d1d5db', borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
             <Link size={15} /> Add Link
           </button>
@@ -521,7 +521,7 @@ function FileRow({ file, onPreview, onDelete, onDownload, downloadingId, categor
               <Tag size={9} />{t}
             </span>
           ))}
-          <select 
+          <select data-admin-edit 
             value={file.category || 'Company General Data'} 
             onChange={(e) => onUpdateCategory(file.id, e.target.value)}
             style={{ fontSize: 11, color: '#dc2626', padding: '1px 4px', border: '1px solid #e0e7ff', borderRadius: 4, background: '#e0e7ff', cursor: 'pointer', outline: 'none', fontWeight: 600 }}
@@ -563,13 +563,13 @@ function FileRow({ file, onPreview, onDelete, onDownload, downloadingId, categor
             </span>
             <input ref={attachInputRef} type="file" style={{ display: 'none' }}
               onChange={e => { onAttach(file.id, e.target.files[0]); e.target.value = '' }} />
-            <button onClick={() => attachInputRef.current?.click()} disabled={attachingId === file.id}
+            <button data-admin-only onClick={() => attachInputRef.current?.click()} disabled={attachingId === file.id}
               style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px', background: '#eff6ff', border: 'none', borderRadius: 6, fontSize: 11, color: '#2563eb', cursor: 'pointer', fontWeight: 600 }}>
               {attachingId === file.id ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />} Attach file
             </button>
           </>
         )}
-        <button onClick={() => onDelete(file.id)}
+        <button data-admin-only onClick={() => onDelete(file.id)}
           style={{ display: 'flex', alignItems: 'center', padding: '5px 8px', background: '#fff0f0', border: 'none', borderRadius: 6, cursor: 'pointer' }}>
           <Trash2 size={12} color="#ef4444" />
         </button>
@@ -803,7 +803,7 @@ function EmptyState({ onUpload }) {
       <FileSpreadsheet size={40} color="#cbd5e1" style={{ marginBottom: 12 }} />
       <p style={{ fontSize: 15, fontWeight: 600, color: '#64748b', margin: '0 0 6px' }}>No files yet</p>
       <p style={{ fontSize: 13, margin: '0 0 16px' }}>Upload a file or add a SharePoint link to get started</p>
-      <button onClick={onUpload}
+      <button data-admin-only onClick={onUpload}
         style={{ padding: '9px 18px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
         <Plus size={14} style={{ marginRight: 5, verticalAlign: 'middle' }} /> Upload your first file
       </button>

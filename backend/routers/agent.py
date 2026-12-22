@@ -1,4 +1,5 @@
-﻿from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Form
+﻿from auth import require_user
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Form
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from models.database import (
@@ -37,7 +38,7 @@ Example:
 ]
 
 Skip fields you have no data for.
-If a field only asks for attachments, certificates, or licenses and does not name a specific document, use "Attached".
+Give the information whenever a field asks for any (name, number, year, figure, details). Use "Attached" only when a field asks for nothing but a document; if it asks for both, give the information.
 Return ONLY the JSON array, no markdown."""
 
 
@@ -63,7 +64,10 @@ def _is_junk_label(s: str) -> bool:
         return True
     s = s.strip()
     if s.startswith("--- Section:") and s.endswith("---"):
-        return False  # legitimate label, not junk
+        # a heading is a legitimate label; a "section" that is only a number or a letter or two
+        # (a piece of a reference no. such as "6") is not a question anyone can answer
+        inner = s[len("--- Section:"):-3]
+        return len(re.sub(r"[^A-Za-z]", "", inner)) < 3
     if _ROMAN_HEADING_RE.match(s):
         return True
     letters = [c for c in s if c.isalpha()]
@@ -99,6 +103,7 @@ def _get_adjacent_label_factory(cell_label_map):
 def process_excel_form(
     client_name: str = Form(...),
     file: UploadFile = File(...),
+    contact_scope: str = Form("ALL"),  # MEP / HVAC / ALL -> which Contact Person-1 (services/contacts.py)
     db: Session = Depends(get_db)
 ):
     """
@@ -120,17 +125,29 @@ def process_excel_form(
     with open(os.path.join(UPLOAD_DIR, safe_name), "wb") as f:
         f.write(file_bytes)
 
-    company_context = build_company_context(db)
+    company_context = build_company_context(db, contact_scope)
     workbook_form_json = build_workbook_form_json(file_bytes)
     structure_name = f"{safe_name}.form_structure.json"
     structure_path = os.path.join(UPLOAD_DIR, structure_name)
     with open(structure_path, "w", encoding="utf-8") as f:
         json.dump(workbook_form_json, f, indent=2, ensure_ascii=False)
 
+    # Past PQs of the same client, a hidden knowledge base (services/client_memory.py): a question asked
+    # on an earlier PQ of this client is answered the same way again. Nothing about it is shown.
+    try:
+        from services.client_memory import ClientMemory
+        client_memory = ClientMemory.load(db, client_name, new_structure=workbook_form_json, scope=contact_scope)
+        if client_memory.forms:
+            print(f"[Past PQs] {len(client_memory.forms)} earlier PQ(s) of '{client_name}'")
+    except Exception as e:
+        print(f"[WARN] Past PQs of this client not loaded: {e}")
+        client_memory = None
+
     print(f"[1/2] Building per-sheet cell maps + classifying sheets for: {file.filename}")
     try:
         sheet_fills, sheet_status, combined_cell_map, match_summary, fill_sources, pending_project_tables = ai_fill_workbook(
-            file_bytes, file.filename, company_context, db, workbook_form_json=workbook_form_json
+            file_bytes, file.filename, company_context, db, workbook_form_json=workbook_form_json,
+            contact_scope=contact_scope, client_memory=client_memory,
         )
     except Exception as e:
         raise HTTPException(500, f"Could not process Excel: {str(e)}")
@@ -148,6 +165,26 @@ def process_excel_form(
     filled_data = {}
     unknown_fields_objs = []
     total_empty_cells = 0
+    # Cells a project table will fill (the picker step) are not questions for the user.
+    table_cells = set()
+    for pt in pending_project_tables or []:
+        sn = pt.get("sheet_name")
+        if pt.get("layout") == "vertical":
+            for bs in pt.get("block_start_rows") or []:
+                for o in range(pt.get("rows_per_block") or 0):
+                    table_cells.add(f"{sn}!{pt.get('answer_column')}{bs + o}")
+        else:
+            start = pt.get("start_row") or 0
+            for col in (pt.get("mapping") or {}).values():
+                for r in range(start, start + (pt.get("available_row_count") or 0)):
+                    table_cells.add(f"{sn}!{col}{r}")
+    try:
+        from services.form_layout import analyze_workbook_layout, option_groups
+        layout_by_sheet = analyze_workbook_layout(file_bytes)    # answer slots + their questions
+    except Exception as e:
+        print("[WARN] Layout analysis unavailable for labels:", e)
+        layout_by_sheet, option_groups = {}, None
+
 
     for sheet_name, cmap_section in [
         (sn, sec) for sn, sec in (
@@ -164,8 +201,10 @@ def process_excel_form(
         get_adjacent_label = _get_adjacent_label_factory(cell_label_map)
 
         fills = sheet_fills.get(sheet_name, {})
+        slots = layout_by_sheet.get(sheet_name) or {}
         for cell, value in fills.items():
-            label = get_adjacent_label(cell)
+            # the slot knows its question; the nearest-text walk can return a ":" or a neighbour
+            label = slots[cell]["label"] if cell in slots and slots[cell].get("label") else get_adjacent_label(cell)
             filled_data[f"{sheet_name}!{cell}"] = {
                 # FIX (live bug -- garbled labels in the UI): this used to be a
                 # literal "—" em-dash, but the source file had it saved with
@@ -180,7 +219,23 @@ def process_excel_form(
 
         all_empty = re.findall(r'\[([A-Z]+\d+)\]=EMPTY', cmap_text)
         total_empty_cells += len(all_empty)
-        raw_unknown = [c for c in all_empty if c not in fills]
+        if slots:
+            # One "Needs your input" question per unanswered slot, in the form's own order. Project
+            # table cells have their own picker and "documents attached" columns the documents
+            # folder; a Yes/No or ☐ group is ONE question (answered with the option's name).
+            ordered = sorted(slots.items(), key=lambda kv: (kv[1]["row"], kv[1]["span"][1]))
+            for c, s in ordered:
+                if s["kind"] != "text" or c in fills or not s.get("label") or f"{sheet_name}!{c}" in table_cells:
+                    continue
+                unknown_fields_objs.append({"label": f"{sheet_name} - {s['label']}", "cell": f"{sheet_name}!{c}"})
+            for gid, g in (option_groups(slots).items() if option_groups else []):
+                if any(c in fills for c in g["cells"]):
+                    continue
+                q = g["question"] or "Select one"
+                unknown_fields_objs.append({"label": f"{sheet_name} - {q} ({' / '.join(g['options'])})",
+                                            "cell": f"{sheet_name}!{g['cells'][0]}"})
+            continue
+        raw_unknown = [c for c in all_empty if c not in fills and f"{sheet_name}!{c}" not in table_cells]
         for c in raw_unknown:
             lbl = get_adjacent_label(c)
             if lbl and _is_junk_label(lbl):
@@ -189,7 +244,8 @@ def process_excel_form(
             if lbl and lbl != c and tagged not in [u["label"] for u in unknown_fields_objs] and lbl not in [u["label"].split(" - ")[-1] for u in unknown_fields_objs]:
                 unknown_fields_objs.append({"label": tagged, "cell": f"{sheet_name}!{c}"})
 
-    unknown_fields_objs = unknown_fields_objs[:15]
+    # (was 15: on a long form the rest of the unanswered questions silently never reached Review)
+    unknown_fields_objs = unknown_fields_objs[:150]
     
     # PASS 3: RAG Fallback
     vs = VectorStore()
@@ -247,7 +303,8 @@ def process_excel_form(
         unknown_fields=enriched_unknown,
         doc_checklist=doc_checklist,
         fill_sources=fill_sources,
-        pending_project_tables=pending_project_tables
+        pending_project_tables=pending_project_tables,
+        contact_scope=contact_scope,
     )
     db.add(form); db.commit(); db.refresh(form)
 
@@ -277,17 +334,34 @@ def _attached_cells(filled: dict) -> list:
     out = []
     for key, v in (filled or {}).items():
         value = v.get("value") if isinstance(v, dict) else v
-        if str(value or "").strip().lower().startswith(("attached", "as attached")):
+        # "Attached", and details given with a copy ("27AAB... (copy attached)")
+        if re.search(r"\battached\b", str(value or ""), re.I):
             label = (v.get("label") if isinstance(v, dict) else "") or ""
             question = label.split(" - ", 1)[-1].replace("--- Section:", " ").replace("---", " ")
+            question = re.sub(r"\s*\(documents attached\)\s*$", "", question)
             out.append({"cell": key, "question": question})
     return out
 
 
 def _documents_package_for(db, form, filled: dict):
+    # The form's workspace is built automatically, laid out like the client's form:
+    # Client / <sheet> / <section> / <sub-item>, with the File Cabinet documents each one asks for.
+    try:
+        from routers.forms import auto_documents_workspace
+        res = auto_documents_workspace(db, form)
+        if res is not None:
+            return res
+    except Exception as e:
+        print("[WARN] Automatic documents workspace failed, using the simple one:", e)
     try:
         from services.doc_attachments import build_documents_package
-        return build_documents_package(db, form.client_name or "Client", form.id, _attached_cells(filled))
+        try:
+            from routers.forms import form_cell_places
+            places = form_cell_places(form)      # put each document under its section / sub-item
+        except Exception as e:
+            print("[WARN] Could not read the form's sections for the documents folder:", e)
+            places = {}
+        return build_documents_package(db, form.client_name or "Client", form.id, _attached_cells(filled), places)
     except Exception as e:
         print("[WARN] Could not build the documents folder:", e)
         return None
@@ -306,6 +380,7 @@ def build_documents_folder(form_id: int, db: Session = Depends(get_db)):
 def process_image_form(
     client_name: str = Form(...),
     file: UploadFile = File(...),
+    contact_scope: str = Form("ALL"),  # MEP / HVAC / ALL -> which Contact Person-1 (services/contacts.py)
     db: Session = Depends(get_db)
 ):
     """Screenshot of portal â†’ GPT-4o reads it visually â†’ returns label:value pairs."""
@@ -314,7 +389,7 @@ def process_image_form(
     file_bytes = file.file.read()
     enforce_upload_size(len(file_bytes))
     content_type = file.content_type or "image/jpeg"
-    company_context = build_company_context(db)
+    company_context = build_company_context(db, contact_scope)
     b64 = base64.standard_b64encode(file_bytes).decode("utf-8")
 
     # FIX (P0 -- bare 500 with no message on any vision failure): unlike the
@@ -361,6 +436,9 @@ def process_image_form(
     try:
         pairs = json.loads(raw)
         filled_data = {p["label"]: p["value"] for p in pairs if p.get("label") and p.get("value")}
+        # Contact Person-2 is typed in by hand on every form (services/contacts.py).
+        from services.contacts import asks_for_contact_person_2
+        filled_data = {k: v for k, v in filled_data.items() if not asks_for_contact_person_2([k])}
     except Exception:
         filled_data = {}
 
@@ -395,15 +473,21 @@ def save_learned_answer(
     answer: str = Form(...),
     form_id: Optional[int] = Form(None),
     save_to_db: bool = Form(True), # Kept for API compatibility
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_user),
 ):
     from models.database import CompanyField
     from utils import normalize_field_key
-    
+    from auth import is_admin
+
     key = normalize_field_key(field_label)
     existing = db.query(CompanyField).filter(CompanyField.field_key == key).first()
-    
-    if existing:
+
+    # Answers typed while filling a PQ stay on that PQ only. Company Data (master data) is
+    # changed only from the Company Data page, never from a PQ -- not even by an admin.
+    if True:
+        pass
+    elif existing:
         existing.value = answer
         existing.confidence = "learned"
         existing.usage_count = (existing.usage_count or 0) + 1
@@ -432,7 +516,8 @@ def save_learned_answer(
             # (e.g. "Sheet1!D6") -- field_label is always the display label, so
             # comparing it against "cell" could never match and this filter
             # never actually removed anything.
-            form.unknown_fields = [f for f in (form.unknown_fields or []) if (f.get("label") if isinstance(f, dict) else f) != field_label]
+            form.unknown_fields = [f for f in (form.unknown_fields or [])
+                                   if field_label not in ((f.get("label"), f.get("cell")) if isinstance(f, dict) else (f,))]
             db.commit()
 
     return {"saved": True, "field": field_label}
@@ -687,6 +772,11 @@ def fill_project_table(
 
         rows_to_fill = len(req.selected_ids)
         ids_to_fill = req.selected_ids[:rows_to_fill]
+        row_records = []          # (row, {field: value}) of each picked project, for the columns below
+
+        def _model_dict(obj):
+            return {c.name.replace("_", " "): getattr(obj, c.name) for c in obj.__table__.columns
+                    if c.name not in ("id",) and getattr(obj, c.name) not in (None, "")}
 
         if req.source == "unified":
             from models.database import UnifiedProject
@@ -697,6 +787,7 @@ def fill_project_table(
                     val = vals.get(m_key)
                     if val not in (None, ""):
                         table_fills[f"{req.sheet_name}!{m_col}{row_num}"] = val
+                row_records.append((row_num, _model_dict(ups[uid])))
 
         elif req.table_type == "project_reference":
             from models.database import ProjectReference
@@ -717,6 +808,7 @@ def fill_project_table(
                 if "contact_designation" in mapping and ref.client_rep_designation: table_fills[f"{req.sheet_name}!{mapping['contact_designation']}{row_num}"] = ref.client_rep_designation
                 if "contact_phone" in mapping and ref.client_rep_phone: table_fills[f"{req.sheet_name}!{mapping['contact_phone']}{row_num}"] = ref.client_rep_phone
                 if "contact_email" in mapping and ref.client_rep_email: table_fills[f"{req.sheet_name}!{mapping['contact_email']}{row_num}"] = ref.client_rep_email
+                row_records.append((row_num, _model_dict(ref)))
 
         elif req.table_type == "project_details":
             from models.database import ProjectDataRecord
@@ -729,6 +821,30 @@ def fill_project_table(
                     val = find_field_value_in_record(rec.data, m_key, column_labels)
                     if val:
                         table_fills[f"{req.sheet_name}!{m_col}{row_num}"] = val
+                row_records.append((row_num, {(column_labels.get(k) or k.replace("_", " ")): v
+                                              for k, v in (rec.data or {}).items() if v not in (None, "")}))
+
+        # Every column of the table gets its detail, not only the few with a known field name:
+        # each column is read by its own heading -- first matched against the project's data
+        # columns, then (for whatever is still blank) taken by the AI from the project's full record.
+        try:
+            from routers.forms import table_columns, ai_fill_table_columns
+            table_cols = table_columns(base_bytes, req.sheet_name, available_rows) or {}
+            for k, c in mapping.items():
+                table_cols.setdefault(c, k.replace("_", " "))
+            if req.table_type == "project_details" and req.source != "unified":
+                for rec, row_num in zip(ordered_records, available_rows):
+                    for c, heading in table_cols.items():
+                        if c in mapping.values() or f"{req.sheet_name}!{c}{row_num}" in table_fills:
+                            continue
+                        val = find_field_value_in_record(rec.data, f"col:{heading}", column_labels)
+                        if val:
+                            table_fills[f"{req.sheet_name}!{c}{row_num}"] = val
+            if row_records:
+                ai_fill_table_columns(req.sheet_name, table_cols, row_records, table_fills)
+        except Exception as e:
+            print(f"[WARN] Extra table columns not filled: {e}")
+            table_cols = {c: k for k, c in mapping.items()}
 
         # Make every row we wrote look like a proper table row (the form's own blank rows are often
         # merged differently from one another), and tall enough for wrapped text.
@@ -740,7 +856,8 @@ def fill_project_table(
                 texts.setdefault(m.group(2), {})[m.group(1)] = val
         if used_rows:
             norm_ops = list(form.row_inserts or [])
-            norm_ops.append({"op": "normalize", "sheet": req.sheet_name, "rows": used_rows, "texts": texts})
+            norm_ops.append({"op": "normalize", "sheet": req.sheet_name, "rows": used_rows, "texts": texts,
+                             "cols": sorted(set(table_cols) | set(mapping.values()))})
             form.row_inserts = norm_ops
 
         rows_available = len(available_rows)

@@ -1,26 +1,101 @@
-import React, { createContext, useContext, useState, useRef, useMemo } from 'react'
+import React, { createContext, useContext, useState, useRef, useMemo, useEffect } from 'react'
+import { formsApi } from '../lib/api'
+
+// Internal-reference fields are remembered in this browser only (localStorage),
+// so they survive closing and reopening the site. They are never sent anywhere.
+const INTERNAL_REF_KEY = 'preque.internalRef'
+function loadInternalRef() {
+  try { return JSON.parse(localStorage.getItem(INTERNAL_REF_KEY)) || {} } catch { return {} }
+}
 
 const FillFormContext = createContext()
 
+// Fill Form progress is kept in this browser as you go, so a page refresh brings you back to the
+// same step with the processed form, your typed answers and project picks. The uploaded file itself
+// can't be kept by a browser: a refresh before processing keeps the other details but needs the file
+// picked again. "Start over" and signing out clear it.
+const PROGRESS_KEY = 'preque.fillForm.v1'
+export function clearFillFormProgress() {
+  try { localStorage.removeItem(PROGRESS_KEY) } catch { /* nothing stored */ }
+}
+function loadProgress() {
+  try {
+    const p = JSON.parse(localStorage.getItem(PROGRESS_KEY))
+    if (!p || typeof p !== 'object') return {}
+    // A refresh during processing: the file is gone, so go back to the upload step.
+    if (!p.result && p.step > 0) p.step = 0
+    return p
+  } catch { return {} }
+}
+
 export function FillFormProvider({ children }) {
-  const [step, setStep] = useState(0)
-  const [mode, setMode] = useState(null)
-  const [clientName, setClientName] = useState('')
+  const saved = useRef(loadProgress()).current
+  const [step, setStep] = useState(saved.step || 0)
+  const [mode, setMode] = useState(saved.mode ?? null)
+  const [clientName, setClientName] = useState(saved.clientName || '')
+  // Internal-reference fields: UI only. Never sent to the backend, never
+  // written into the filled preque, exports or history.
+  const [bdIncharge, setBdIncharge] = useState(() => loadInternalRef().bdIncharge || '')
+  const [industrySector, setIndustrySector] = useState(() => loadInternalRef().industrySector || '')
+  const [refClientName, setRefClientName] = useState(() => loadInternalRef().refClientName || '')
+  useEffect(() => {
+    try {
+      localStorage.setItem(INTERNAL_REF_KEY, JSON.stringify({ bdIncharge, industrySector, refClientName }))
+    } catch { /* storage unavailable: fields just won't persist */ }
+  }, [bdIncharge, industrySector, refClientName])
+  // Which Contact Person-1 the form gets: MEP (Sachin), HVAC (Vishal) or ALL (Jasraj)
+  const [contactScope, setContactScope] = useState(saved.contactScope || 'ALL')
   const [file, setFile] = useState(null)
   const [dragOver, setDragOver] = useState(false)
   const [loading, setLoading] = useState(false)
-  const [result, setResult] = useState(null)
-  const [humanAnswers, setHumanAnswers] = useState({})
+  const [result, setResult] = useState(saved.result || null)
+  const [humanAnswers, setHumanAnswers] = useState(saved.humanAnswers || {})
   const [savingField, setSavingField] = useState(null)
-  const [savedFields, setSavedFields] = useState(new Set())
+  const [savedFields, setSavedFields] = useState(() => new Set(saved.savedFields || []))
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState(null)
   
   // Picker state
-  const [pendingTables, setPendingTables] = useState([])
-  const [activePendingIndex, setActivePendingIndex] = useState(null)
+  const [pendingTables, setPendingTables] = useState(saved.pendingTables || [])
+  const [activePendingIndex, setActivePendingIndex] = useState(saved.activePendingIndex ?? null)
   const [pickerCandidates, setPickerCandidates] = useState([])
-  const [pickerSelectedIds, setPickerSelectedIds] = useState(new Set())
+  const [pickerSelectedIds, setPickerSelectedIds] = useState(() => new Set(saved.pickerSelectedIds || []))
+
+  // Keep the progress (a short moment after each change, so typing stays smooth)
+  useEffect(() => {
+    const t = setTimeout(() => {
+      const snap = {
+        step, mode, clientName, contactScope, result, humanAnswers,
+        savedFields: [...savedFields], pendingTables, activePendingIndex,
+        pickerSelectedIds: [...pickerSelectedIds],
+      }
+      try {
+        localStorage.setItem(PROGRESS_KEY, JSON.stringify(snap))
+      } catch {
+        // Too big for the browser's storage: keep everything but the filled values, which are
+        // fetched again from the server after a refresh.
+        try {
+          const small = { ...snap, result: result ? { ...result, filled_data: undefined, refetch: true } : null }
+          localStorage.setItem(PROGRESS_KEY, JSON.stringify(small))
+        } catch { /* storage unavailable */ }
+      }
+    }, 400)
+    return () => clearTimeout(t)
+  }, [step, mode, clientName, contactScope, result, humanAnswers, savedFields, pendingTables, activePendingIndex, pickerSelectedIds])
+
+  // After a refresh: bring the saved form up to date from the server (values filled since, or
+  // ones that didn't fit in the browser's storage)
+  useEffect(() => {
+    if (!saved.result?.form_id) return
+    formsApi.get(saved.result.form_id)
+      .then(r => setResult(prev => prev ? { ...prev, filled_data: r.data.filled_data, refetch: undefined } : prev))
+      .catch(e => {
+        if (e.response?.status === 404) {        // the form was deleted meanwhile: start fresh
+          clearFillFormProgress()
+          setResult(null); setStep(0)
+        }
+      })
+  }, [])   // eslint-disable-line react-hooks/exhaustive-deps
   const [pickerSearch, setPickerSearch] = useState('')
   const [pickerLoading, setPickerLoading] = useState(false)
   const [pickerSubmitting, setPickerSubmitting] = useState(false)
@@ -53,7 +128,8 @@ export function FillFormProvider({ children }) {
   const [googleSheetLink, setGoogleSheetLink] = useState(null)
   
   const reset = () => {
-    setStep(0); setMode(null); setClientName(''); setFile(null)
+    clearFillFormProgress()
+    setStep(0); setMode(null); setClientName(''); setContactScope('ALL'); setFile(null)
     setResult(null); setHumanAnswers({}); setSavedFields(new Set()); setError(null)
     setPreview(null); setPreviewLoading(false); setActiveSheet(null)
     setExporting(false); setGoogleSheetLink(null)
@@ -72,6 +148,10 @@ export function FillFormProvider({ children }) {
     step, setStep,
     mode, setMode,
     clientName, setClientName,
+    bdIncharge, setBdIncharge,
+    industrySector, setIndustrySector,
+    refClientName, setRefClientName,
+    contactScope, setContactScope,
     file, setFile,
     dragOver, setDragOver,
     loading, setLoading,
@@ -109,7 +189,7 @@ export function FillFormProvider({ children }) {
     googleSheetLink, setGoogleSheetLink,
     reset
   }), [
-    step, mode, clientName, file, dragOver, loading, result, humanAnswers,
+    step, mode, clientName, bdIncharge, industrySector, refClientName, contactScope, file, dragOver, loading, result, humanAnswers,
     savingField, savedFields, copied, error, pendingTables, activePendingIndex,
     pickerCandidates, pickerSelectedIds, pickerSearch, pickerLoading, pickerSubmitting,
     refRegionFilter, refStatusFilter, pdFiles, pdActiveFile, pdActiveSheet,

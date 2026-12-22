@@ -1,17 +1,29 @@
-import { useState, useRef, useEffect } from 'react'
-import { Upload, Image, FileSpreadsheet, Sparkles, CheckCircle2, AlertCircle, Download, Copy, FileCheck, ChevronRight, X, Save, Loader2, RotateCcw, FileText, Search, Eye, Check, Database } from 'lucide-react'
-import { agentApi, formsApi, docsApi, projectPickerApi, projectDataApi } from '../lib/api'
+import { useState, useRef, useEffect, useMemo } from 'react'
+import { Upload, Image, FileSpreadsheet, Sparkles, CheckCircle2, AlertCircle, Download, Copy, FileCheck, ChevronRight, X, Save, Pencil, Paperclip, FolderOpen, FolderPlus, Loader2, RotateCcw, FileText, Search, Eye, Check, Database } from 'lucide-react'
+import { agentApi, formsApi, docsApi, projectPickerApi, projectDataApi, projectFilesApi } from '../lib/api'
 import { useFillForm } from '../contexts/FillFormContext'
 import UnifiedPicker from '../components/UnifiedPicker'
 import DocumentsFolderCard from '../components/DocumentsFolderCard'
+import SheetPreview from '../components/SheetPreview'
 
 const BASE_STEPS = ['Upload', 'Processing', 'Review', 'Output']
+
+// Names shown here match the Contact Person-1 sub-contacts on the Company page (backend/services/contacts.py).
+const CONTACT_SCOPES = [
+  { value: 'MEP', label: 'MEP', person: 'Sachin Baraskar' },
+  { value: 'HVAC', label: 'HVAC', person: 'Vishal Jadhav' },
+  { value: 'ALL', label: 'Any / All', person: 'Jasraj Chauhan' },
+]
 
 export default function FillForm() {
   const {
     step, setStep,
     mode, setMode,
     clientName, setClientName,
+    bdIncharge, setBdIncharge,
+    industrySector, setIndustrySector,
+    refClientName, setRefClientName,
+    contactScope, setContactScope,
     file, setFile,
     dragOver, setDragOver,
     loading, setLoading,
@@ -49,6 +61,323 @@ export default function FillForm() {
     googleSheetLink, setGoogleSheetLink,
     reset
   } = useFillForm()
+
+  // ── Review step: sections + per-section documents ──
+  const [reviewSections, setReviewSections] = useState(null)   // {sections, field_section}
+  const [docFolders, setDocFolders] = useState([])             // the form's documents workspace, flat
+  const [docsPanelFor, setDocsPanelFor] = useState(null)
+  const [docTarget, setDocTarget] = useState('__section__')     // folder the next documents go into
+  const [newSubfolders, setNewSubfolders] = useState({})       // {section key: [names]} made here, still empty
+  const [docsBusy, setDocsBusy] = useState(false)
+  const [cabinetSearch, setCabinetSearch] = useState('')
+  const [cabinetResults, setCabinetResults] = useState([])
+  const [cabinetSelected, setCabinetSelected] = useState(new Set())
+  const cabinetTimer = useRef(null)
+
+  useEffect(() => {
+    if (!result?.form_id || mode === 'rfp') return
+    let cancelled = false
+    formsApi.sections(result.form_id)
+      .then(r => { if (!cancelled) { setReviewSections(r.data); setDocFolders(r.data.documents?.folders || []) } })
+      .catch(() => { if (!cancelled) setReviewSections({ sections: [], field_section: {} }) })
+    return () => { cancelled = true }
+  }, [result?.form_id, mode])
+
+  // Labels are stored as "<Sheet> - <field>"; on screen the sheet name is just noise.
+  const displayLabel = (label) => {
+    const text = String(label ?? '')
+    const sheets = new Set((reviewSections?.sections || []).map(x => x.sheet).filter(Boolean))
+    const m = /^(.+?)\s+[-–—]\s+(.+)$/s.exec(text)
+    if (m && (sheets.size === 0 || sheets.has(m[1].trim()))) return m[2]
+    return text
+  }
+
+  // Folder specs mirror the backend: a section folder ("9. EHS ...") and sub-item folders ("9.2 ...").
+  const secSpec = (sec) => {
+    const num = String(sec.number || '').trim().replace(/\.$/, '')
+    return { key: sec.key || sec.id, name: num ? `${num}. ${sec.title}` : sec.title }
+  }
+  // With several sheets, a section's folder sits inside its sheet's folder
+  const prefixOf = (sec) => (sec.sheet_folder ? [sec.sheet_folder] : [])
+  const sectionFolderOf = (sec) => docFolders.find(f => f.key === secSpec(sec).key &&
+    (sec.sheet_folder ? f.parent_key === sec.sheet_folder.key : !f.parent_id))
+  // The section's folder and everything inside it, depth-first: [{folder, depth}]
+  const folderTreeOf = (sec) => {
+    const root = sectionFolderOf(sec)
+    if (!root) return []
+    const out = []
+    const walk = (f, depth) => {
+      out.push({ folder: f, depth })
+      docFolders.filter(c => c.parent_id === f.id).forEach(c => walk(c, depth + 1))
+    }
+    walk(root, 0)
+    return out
+  }
+  // Where documents for a section can go: the section itself, each sub-item of the client's form,
+  // and any other sub-folder (made here or in Workspaces).
+  const targetsFor = (sec) => {
+    const spec = secSpec(sec)
+    const pre = prefixOf(sec)
+    const list = [{ value: '__section__', label: `${spec.name} (${sec.is_sheet ? 'sheet' : 'section'} folder)`, path: [...pre, spec] }]
+    const subs = sec.subsections || []
+    subs.forEach(sub => list.push({ value: `sub:${sub.key}`, label: `${sub.key.replace(/'+$/, '')} ${sub.title}`,
+      path: [...pre, spec, { key: sub.key, name: `${sub.key.replace(/'+$/, '')} ${sub.title}` }] }))
+    const root = sectionFolderOf(sec)
+    const subKeys = new Set(subs.map(x => x.key))
+    docFolders.filter(f => root && f.parent_id === root.id && !subKeys.has(f.key)).forEach(f =>
+      list.push({ value: `folder:${f.id}`, label: f.name, path: [...pre, spec, { key: f.key || '', name: f.name }] }))
+    ;(newSubfolders[spec.key] || []).forEach(name => {
+      if (!list.some(t => t.label === name)) list.push({ value: `new:${name}`, label: name, path: [...pre, spec, { key: `${spec.key}/${name}`, name }] })
+    })
+    return list
+  }
+  const addSubfolder = (sec) => {
+    const name = (window.prompt('Name of the new sub-folder (e.g. ISO certificates, Site photos):') || '').trim()
+    if (!name) return
+    const key = secSpec(sec).key
+    setNewSubfolders(prev => ({ ...prev, [key]: [...(prev[key] || []), name] }))
+    setDocTarget(`new:${name}`)
+  }
+
+  const cellOrder = (key) => {
+    const m = /!([A-Z]{1,3})(\d+)$/.exec(String(key || ''))
+    if (!m) return [1e9, 0]
+    const col = m[1].split('').reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0)
+    return [parseInt(m[2], 10), col]
+  }
+  const byCell = (a, b) => { const x = cellOrder(a), y = cellOrder(b); return x[0] - y[0] || x[1] - y[1] }
+
+  const buildReviewGroups = () => {
+    const filled = Object.entries(result?.filled_data || {})
+    const unknown = result?.unknown_fields || []
+    const fs = reviewSections?.field_section || {}
+    const secs = reviewSections?.sections || []
+    const unknownKey = (f) => (typeof f === 'object' && f?.cell) ? f.cell : (typeof f === 'object' ? f?.label : f)
+    const groups = secs.map(sec => ({ section: sec, filled: [], unknown: [] }))
+    const byId = Object.fromEntries(groups.map(g => [g.section.id, g]))
+    const fallback = { section: { id: '__all__', title: secs.length ? 'Other' : 'All fields', number: null }, filled: [], unknown: [] }
+    filled.forEach(([k, d]) => (byId[fs[k]] || fallback).filled.push([k, d]))
+    unknown.forEach(f => (byId[fs[unknownKey(f)]] || fallback).unknown.push(f))
+    groups.forEach(g => { g.filled.sort((a, b) => byCell(a[0], b[0])); g.unknown.sort((a, b) => byCell(unknownKey(a), unknownKey(b))) })
+    if (fallback.filled.length || fallback.unknown.length) groups.push(fallback)
+    return groups
+  }
+
+  const searchCabinet = (q) => {
+    setCabinetSearch(q)
+    clearTimeout(cabinetTimer.current)
+    cabinetTimer.current = setTimeout(async () => {
+      try {
+        const r = await projectFilesApi.list(q.trim() ? { search: q.trim() } : {})
+        setCabinetResults((r.data.files || []).slice(0, 50))
+      } catch { setCabinetResults([]) }
+    }, 250)
+  }
+
+  const openDocsPanel = (sectionId) => {
+    if (docsPanelFor === sectionId) { setDocsPanelFor(null); return }
+    setDocsPanelFor(sectionId)
+    setDocTarget('__section__')
+    setCabinetSelected(new Set())
+    searchCabinet('')
+  }
+
+  const applyDocsResponse = (data) => {
+    const docs = data?.documents
+    if (!docs) return
+    setDocFolders(docs.folders || [])
+    if (docs.package_id) {
+      setResult(prev => ({ ...prev, documents_package: { ...(prev.documents_package || {}), package_id: docs.package_id, name: docs.package_name || prev.documents_package?.name } }))
+    }
+  }
+
+  const addSectionDocs = async (sec, files, fileIds) => {
+    if (!files.length && !fileIds.length) return
+    const target = targetsFor(sec).find(t => t.value === docTarget) || targetsFor(sec)[0]
+    setDocsBusy(true)
+    try {
+      const r = await formsApi.addSectionDocuments(result.form_id, sec.title, files, fileIds, target.path)
+      applyDocsResponse(r.data)
+      setCabinetSelected(new Set())
+    } catch (e) {
+      setError(e.response?.data?.detail || e.message || 'Could not add the documents.')
+    } finally { setDocsBusy(false) }
+  }
+
+  const removeSectionDoc = async (itemId) => {
+    try {
+      const r = await formsApi.removeSectionDocument(result.form_id, itemId)
+      applyDocsResponse(r.data)
+    } catch (e) {
+      setError(e.response?.data?.detail || e.message || 'Could not remove the document.')
+    }
+  }
+
+  // Internal Reference (BD Incharge / Industry / Client Name) is tracked on the form's workspace
+  // only -- it is never part of the processed form. Sent once a form exists, and again on edits.
+  useEffect(() => {
+    if (!result?.form_id || mode === 'rfp') return
+    const t = setTimeout(() => {
+      formsApi.setInternalRef(result.form_id, {
+        bd_incharge: bdIncharge, industry_sector: industrySector, client_name: refClientName,
+      }).catch(() => { /* tracking only: never block the form */ })
+    }, 600)
+    return () => clearTimeout(t)
+  }, [result?.form_id, mode, bdIncharge, industrySector, refClientName])
+
+  // Inline editing of auto-filled values on the Review step
+  const [editingKey, setEditingKey] = useState(null)
+  const [editValue, setEditValue] = useState('')
+  // Live Excel preview beside Review: the box being answered / edited, and what to draw on top of
+  // the saved sheet (saved values, typed answers, the edit in progress) so changes show at once.
+  const [focusKey, setFocusKey] = useState(null)
+  const previewOverlay = useMemo(() => {
+    const o = {}
+    Object.entries(result?.filled_data || {}).forEach(([k, v]) => {
+      const val = v && typeof v === 'object' ? v.value : v
+      if (val !== undefined && val !== null) o[k] = String(val)
+    })
+    Object.entries(humanAnswers || {}).forEach(([k, v]) => { if (k.includes('!') && String(v || '').trim()) o[k] = v })
+    if (editingKey) o[editingKey] = editValue
+    return o
+  }, [result?.filled_data, humanAnswers, editingKey, editValue])
+  const [savingEdit, setSavingEdit] = useState(false)
+  const [editedKeys, setEditedKeys] = useState(new Set())
+
+  // ── Review step: one row per auto-filled value (pencil to edit) ──
+  const renderFilledRow = (key, data, idx) => {
+    const label = typeof data === 'object' && data !== null ? data.label : key;
+    const value = typeof data === 'object' && data !== null ? data.value : data;
+    const isEditing = editingKey === key;
+    return (
+      <div key={key || idx} className="flex items-start gap-3 py-2 border-b last:border-0 border-gray-100/50">
+        <div className="flex flex-col flex-1 min-w-0">
+          <span className="text-xs text-gray-400 font-medium flex items-center gap-2">
+            {displayLabel(label)}
+            {editedKeys.has(key) && <span className="text-[10px] font-semibold text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded">Edited</span>}
+          </span>
+          {isEditing ? (
+            <div className="mt-1.5">
+              <textarea
+                autoFocus
+                rows={Math.min(6, Math.max(1, String(editValue).split('\n').length))}
+                className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 bg-white"
+                value={editValue}
+                onChange={e => setEditValue(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Escape') cancelEdit()
+                  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) saveEdit(key, label)
+                }}
+              />
+              <div className="flex items-center gap-2 mt-2">
+                <button onClick={() => saveEdit(key, label)} disabled={savingEdit}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-brand-600 hover:bg-brand-700 text-white flex items-center gap-1.5">
+                  {savingEdit ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} Save
+                </button>
+                <button onClick={cancelEdit} disabled={savingEdit}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 hover:bg-gray-200 text-gray-600">
+                  Cancel
+                </button>
+                <span className="text-[11px] text-gray-400">Leave blank to clear this cell</span>
+              </div>
+            </div>
+          ) : (
+            <span className="text-sm text-gray-800 font-semibold mt-0.5 whitespace-pre-wrap break-words">{value}</span>
+          )}
+        </div>
+        {!isEditing && (
+          <button onClick={() => startEdit(key, value)} title="Edit"
+            className="shrink-0 mt-1 p-1.5 rounded-md text-gray-400 hover:text-brand-700 hover:bg-brand-50 transition-colors">
+            <Pencil size={14} />
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  // ── Review step: one card per field that needs input ──
+  const renderUnknownField = (f, idx) => {
+    const fieldLabel = typeof f === 'object' ? f.label : f;
+    const fieldKey = typeof f === 'object' && f.cell ? f.cell : fieldLabel;
+    const suggested = typeof f === 'object' ? f.suggested_answer : '';
+    const source = typeof f === 'object' ? f.suggested_source : '';
+
+    return (
+      <div key={idx} className="flex flex-col p-4 bg-gray-50 border border-gray-100 rounded-xl relative group">
+        <div className="flex justify-between items-start mb-2">
+          <span className="text-sm font-semibold text-gray-800">{displayLabel(fieldLabel)}</span>
+          {suggested && (
+            <span className="text-[10px] font-bold tracking-wider text-purple-600 uppercase bg-purple-100 px-2 py-0.5 rounded-full flex items-center gap-1">
+              <Sparkles size={10} /> AI Suggestion
+            </span>
+          )}
+        </div>
+
+        {suggested && (
+          <div className="text-xs text-gray-500 mb-3 flex items-center gap-1.5">
+            <CheckCircle2 size={12} className="text-green-500" />
+            Found in: <span className="font-medium text-gray-700">{source}</span>
+          </div>
+        )}
+
+        <div className="relative">
+          <input
+            type="text"
+            className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all bg-white"
+            placeholder={suggested ? `Accept suggestion or type manually...` : `Type manual answer...`}
+            value={humanAnswers[fieldKey] || ''}
+            onFocus={() => setFocusKey(fieldKey)}
+            onChange={(e) => {
+              setHumanAnswers(prev => ({ ...prev, [fieldKey]: e.target.value }))
+              setSavedFields(prev => { const n = new Set(prev); n.delete(fieldKey); return n })
+            }}
+          />
+          {suggested && (
+            <button 
+              onClick={() => setHumanAnswers(prev => ({ ...prev, [fieldKey]: suggested }))}
+              className="absolute right-2 top-1.5 px-2 py-1 bg-purple-100 hover:bg-purple-200 text-purple-700 text-xs font-medium rounded-md transition-colors"
+            >
+              Use Suggestion
+            </button>
+          )}
+        </div>
+        <div className="mt-3 flex justify-end">
+          <button onClick={() => saveAnswer(fieldKey)}
+            disabled={!humanAnswers[fieldKey]?.trim() || savingField === fieldKey}
+            className={`px-3 py-2 rounded-lg text-xs font-medium transition-colors ${
+              savedFields.has(fieldKey) ? 'bg-green-50 text-green-700' : 'bg-gray-100 hover:bg-brand-50 hover:text-brand-700 text-gray-600'
+            }`}>
+            {savingField === fieldKey ? <Loader2 size={13} className="animate-spin" /> :
+             savedFields.has(fieldKey) ? '✓ Saved' : <Save size={13} />}
+          </button>
+        </div>
+        <p className="text-xs text-gray-400 mt-1">Answer will be saved for future forms</p>
+      </div>
+    );
+  }
+
+  const startEdit = (key, value) => { setEditingKey(key); setEditValue(value ?? ''); setFocusKey(key) }
+  const cancelEdit = () => { setEditingKey(null); setEditValue('') }
+  const saveEdit = async (key, label) => {
+    setSavingEdit(true)
+    try {
+      await formsApi.editField(result.form_id, key, editValue, label)
+      setResult(prev => {
+        const fd = { ...(prev.filled_data || {}) }
+        if (editValue.trim()) {
+          const old = fd[key]
+          fd[key] = typeof old === 'object' && old !== null ? { ...old, value: editValue } : { label, value: editValue }
+        } else {
+          delete fd[key]
+        }
+        return { ...prev, filled_data: fd }
+      })
+      setEditedKeys(prev => new Set([...prev, key]))
+      cancelEdit()
+    } catch (e) {
+      setError(e.response?.data?.detail || e.message || 'Could not save the edit.')
+    } finally { setSavingEdit(false) }
+  }
   // Project tables are picked from the unified project register by default; the older
   // per-source pickers stay available through the toggle.
   const [useUnifiedPicker, setUseUnifiedPicker] = useState(true)
@@ -229,6 +558,30 @@ export default function FillForm() {
     }
   }, [activePendingIndex, pickerSearch, refRegionFilter, refStatusFilter, pendingTables])
   
+  // For each project table, open the sheet that fits it: the industry the PQ asks for (its sheet in
+  // the projects workbook), with Ongoing (or Completed) projects listed first. The user can still
+  // switch to any file or sheet.
+  const [pdSuggestion, setPdSuggestion] = useState(null)
+  const suggestedFor = useRef(null)
+  useEffect(() => {
+    if (activePendingIndex === null || !pendingTables[activePendingIndex]) return
+    const current = pendingTables[activePendingIndex]
+    if (current.table_type !== 'project_details' || suggestedFor.current === activePendingIndex) return
+    suggestedFor.current = activePendingIndex
+    projectDataApi.suggestSheet({
+      text: current.subheading || '', sector: current.sector_hint || '', status: current.status_filter || '',
+    }).then(r => {
+      const s = r.data
+      if (!s?.source_file) { setPdSuggestion(null); return }
+      setPdActiveFile(s.source_file)
+      setPdActiveSheet(s.source_sheet)
+      setPdSearch('')
+      setPdActiveFilterValues({})
+      setPdPage(1)
+      setPdSuggestion(s)
+    }).catch(() => setPdSuggestion(null))
+  }, [activePendingIndex, pendingTables])   // eslint-disable-line react-hooks/exhaustive-deps
+
   // Load sheet records for project_details
   useEffect(() => {
     if (activePendingIndex === null || !pendingTables[activePendingIndex]) return
@@ -247,10 +600,13 @@ export default function FillForm() {
           if (v) filterParams[k] = v
         })
         
+        const prefer = pdSuggestion && pdSuggestion.source_file === pdActiveFile && pdSuggestion.source_sheet === pdActiveSheet
+          && pdSuggestion.prefer_status ? { prefer_status: pdSuggestion.prefer_status, status_key: pdSuggestion.status_key } : {}
         const recordsResponse = await projectDataApi.getSheetRecords(pdActiveFile, pdActiveSheet, {
           page: pdPage,
           page_size: 50,
           search: pdSearch,
+          ...prefer,
           ...filterParams
         })
         
@@ -267,9 +623,13 @@ export default function FillForm() {
       loadSheetData()
     }, 400)
     return () => clearTimeout(timeoutId)
-  }, [activePendingIndex, pdActiveFile, pdActiveSheet, pdPage, pdSearch, pdActiveFilterValues, pendingTables])
+  }, [activePendingIndex, pdActiveFile, pdActiveSheet, pdPage, pdSearch, pdActiveFilterValues, pendingTables, pdSuggestion])
   
+  // Moving to another table starts with nothing picked (but a refresh keeps the restored picks)
+  const pickerIndexSeen = useRef(activePendingIndex)
   useEffect(() => {
+    if (pickerIndexSeen.current === activePendingIndex) return
+    pickerIndexSeen.current = activePendingIndex
     setPickerSelectedIds(new Set())
   }, [activePendingIndex])
   
@@ -311,8 +671,8 @@ export default function FillForm() {
         return
       }
       const res = mode === 'excel'
-        ? await agentApi.processExcel(clientName, file)
-        : await agentApi.processImage(clientName, file)
+        ? await agentApi.processExcel(clientName, file, contactScope)
+        : await agentApi.processImage(clientName, file, contactScope)
       const newResult = res.data
       setResult(newResult)
       if (newResult.pending_project_tables?.length > 0) {
@@ -342,22 +702,39 @@ export default function FillForm() {
     }
   }
 
-  const saveAnswer = async (fieldLabel) => {
-    const answer = humanAnswers[fieldLabel]
+  // "Needs your input" answers are saved in ONE request per click: saved one request each, in
+  // parallel, they overwrote each other on the server and only the last answer reached the Excel.
+  const labelForKey = (key) => {
+    const f = (result?.unknown_fields || []).find(u => (typeof u === 'object' ? (u.cell || u.label) : u) === key)
+    return typeof f === 'object' && f ? f.label : key
+  }
+  const persistAnswers = async (entries) => {
+    if (!entries.length || !result?.form_id) return
+    const answers = entries.map(([key, value]) => ({ key, label: labelForKey(key), value }))
+    await formsApi.saveAnswers(result.form_id, answers)
+    setResult(prev => {
+      const fd = { ...(prev.filled_data || {}) }
+      answers.forEach(a => { fd[a.key] = { label: a.label, value: a.value } })
+      return { ...prev, filled_data: fd }
+    })
+  }
+
+  const saveAnswer = async (fieldKey) => {
+    const answer = humanAnswers[fieldKey]
     if (!answer?.trim()) return
-    setSavingField(fieldLabel)
+    setSavingField(fieldKey)
     try {
-      await agentApi.saveLearnedAnswer(fieldLabel, answer, result?.form_id, true)
-      setSavedFields(prev => new Set([...prev, fieldLabel]))
+      await persistAnswers([[fieldKey, answer]])
+      setSavedFields(prev => new Set([...prev, fieldKey]))
     } catch (e) {
-      setError(e.response?.data?.detail || e.message || `Could not save "${fieldLabel}".`)
+      setError(e.response?.data?.detail || e.message || `Could not save "${fieldKey}".`)
     } finally { setSavingField(null) }
   }
 
   const saveAllAnswers = async () => {
-    const toSave = Object.entries(humanAnswers).filter(([label, answer]) => answer?.trim() && !savedFields.has(label))
+    const toSave = Object.entries(humanAnswers).filter(([key, answer]) => answer?.trim() && !savedFields.has(key))
     try {
-      await Promise.all(toSave.map(([label, answer]) => agentApi.saveLearnedAnswer(label, answer, result?.form_id, true)))
+      await persistAnswers(toSave)
       setSavedFields(new Set(Object.keys(humanAnswers)))
       setStep(pendingTables.length > 0 ? 4 : 3)
     } catch (e) {
@@ -432,7 +809,7 @@ export default function FillForm() {
   const isOutputStep = step === (pendingTables.length > 0 ? 4 : 3) && !!result
 
   return (
-    <div className="p-8 max-w-5xl">
+    <div className={`p-8 ${mode !== 'rfp' && result && step === (pendingTables.length > 0 ? 3 : 2) ? 'max-w-[1800px]' : 'max-w-5xl'}`}>
       {/* Header */}
       <div className="mb-8 flex items-start justify-between gap-4">
         <div>
@@ -496,6 +873,46 @@ export default function FillForm() {
               onChange={e => setClientName(e.target.value)} />
             <p className="text-xs text-gray-400 mt-1.5">Used to identify this form in history</p>
           </div>
+
+          {/* Internal reference only: these values stay in the browser and are
+              never sent to the backend or included in the filled preque. */}
+          <div className="card p-6">
+            <label className="block text-sm font-medium text-gray-700 mb-1">Internal Reference</label>
+            <p className="text-xs text-gray-400 mb-4">For internal reference only. Not processed and not included in the final preque.</p>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-gray-600 mb-1.5">BD Incharge</label>
+                <input className="input w-full" placeholder="e.g. Rahul Mehta" value={bdIncharge}
+                  onChange={e => setBdIncharge(e.target.value)} />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-gray-600 mb-1.5">Industry / Sector</label>
+                <input className="input w-full" placeholder="e.g. Data Centre" value={industrySector}
+                  onChange={e => setIndustrySector(e.target.value)} />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-gray-600 mb-1.5">Client Name</label>
+                <input className="input w-full" placeholder="e.g. JLL" value={refClientName}
+                  onChange={e => setRefClientName(e.target.value)} />
+              </div>
+            </div>
+          </div>
+
+          {/* Contact person: Contact Person-1 depends on the form's scope of work; Contact Person-2 is typed in at Review.
+              Not used by RFP questionnaires, so hidden for that mode. */}
+          {mode !== 'rfp' && <div className="card p-6">
+            <label className="block text-sm font-medium text-gray-700 mb-2">Scope of work (sets Contact Person-1)</label>
+            <div className="flex flex-wrap gap-2">
+              {CONTACT_SCOPES.map(s => (
+                <button key={s.value} type="button" onClick={() => setContactScope(s.value)}
+                  className={`px-3 py-2 rounded-lg border text-sm text-left transition-colors ${contactScope === s.value ? 'border-brand-500 bg-brand-50 text-brand-700' : 'border-gray-200 text-gray-600 hover:border-gray-300'}`}>
+                  <span className="font-medium">{s.label}</span>
+                  <span className="block text-xs text-gray-500">{s.person}</span>
+                </button>
+              ))}
+            </div>
+            <p className="text-xs text-gray-400 mt-1.5">Contact Person-2 is left blank on the form so you can type it in at the Review step.</p>
+          </div>}
 
           {/* Mode selection */}
           <div className="grid grid-cols-3 gap-4">
@@ -793,6 +1210,11 @@ export default function FillForm() {
                         </div>
                       ) : (
                         <>
+                          {pdSuggestion && pdSuggestion.source_file === pdActiveFile && pdSuggestion.source_sheet === pdActiveSheet && (
+                            <div className="text-xs rounded-lg bg-blue-50 border border-blue-100 text-blue-800 px-3 py-2">
+                              Suggested for this table: <b>{pdSuggestion.source_sheet}</b> ({pdSuggestion.reason}). You can pick another file or sheet below.
+                            </div>
+                          )}
                           <div className="flex items-center justify-between">
                              <div className="flex items-center gap-4">
                               <span className="text-sm font-medium text-gray-700">Source:</span>
@@ -1073,7 +1495,8 @@ export default function FillForm() {
 
       {/* STEP 3: Review (previously step 2) */}
       {mode !== 'rfp' && step === (pendingTables.length > 0 ? 3 : 2) && result && (
-        <div className="space-y-6">
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
+        <div className="space-y-6 min-w-0">
           {/* Stats bar */}
           <div className="grid grid-cols-4 gap-4">
             {[
@@ -1091,98 +1514,140 @@ export default function FillForm() {
 
           <DocumentsFolderCard info={result.documents_package} />
 
-          {/* Auto-filled answers */}
-          <div className="card">
-            <div className="p-4 border-b border-gray-100 flex items-center justify-between">
-              <h3 className="font-medium text-gray-900 flex items-center gap-2">
-                <CheckCircle2 size={17} className="text-green-600" />
-                Auto-filled ({result.auto_filled} fields)
-              </h3>
-              <span className="badge-green">Ready</span>
-            </div>
-            <div className="divide-y divide-gray-50 p-4">
-              {Object.entries(result.filled_data || {}).map(([key, data], idx) => {
-                const label = typeof data === 'object' && data !== null ? data.label : key;
-                const value = typeof data === 'object' && data !== null ? data.value : data;
-                return (
-                  <div key={idx} className="flex flex-col py-2 border-b last:border-0 border-gray-100/50">
-                    <span className="text-xs text-gray-400 font-medium">{label}</span>
-                    <span className="text-sm text-gray-800 font-semibold mt-0.5">{value}</span>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Unknown fields */}
-          {result.unknown_fields?.length > 0 && (
-            <div className="card">
-              <div className="p-4 border-b border-gray-100 flex items-center justify-between">
-                <h3 className="font-medium text-gray-900 flex items-center gap-2">
-                  <AlertCircle size={17} className="text-amber-500" />
-                  Needs your input ({result.unknown_fields.length} fields)
-                </h3>
-                <span className="badge-amber">Action required</span>
-              </div>
-              <div className="space-y-4 p-4">
-                {result.unknown_fields.map((f, idx) => {
-                  const fieldLabel = typeof f === 'object' ? f.label : f;
-                  const fieldKey = typeof f === 'object' && f.cell ? f.cell : fieldLabel;
-                  const suggested = typeof f === 'object' ? f.suggested_answer : '';
-                  const source = typeof f === 'object' ? f.suggested_source : '';
-
-                  return (
-                    <div key={idx} className="flex flex-col p-4 bg-gray-50 border border-gray-100 rounded-xl relative group">
-                      <div className="flex justify-between items-start mb-2">
-                        <span className="text-sm font-semibold text-gray-800">{fieldLabel}</span>
-                        {suggested && (
-                          <span className="text-[10px] font-bold tracking-wider text-purple-600 uppercase bg-purple-100 px-2 py-0.5 rounded-full flex items-center gap-1">
-                            <Sparkles size={10} /> AI Suggestion
-                          </span>
+          {/* Review grouped by the form's own sections */}
+          {(() => {
+            const groups = buildReviewGroups()
+            return groups.map(g => {
+              const tree = folderTreeOf(g.section)
+              const docCount = tree.reduce((n, t) => n + t.folder.docs.length, 0)
+              const targets = targetsFor(g.section)
+              const panelOpen = docsPanelFor === g.section.id
+              return (
+                <div key={g.section.id} className="card">
+                  <div className="p-4 border-b border-gray-100 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="font-medium text-gray-900 flex items-center gap-2">
+                        {g.section.number && (
+                          <span className="w-6 h-6 rounded-md bg-gray-100 text-gray-600 text-xs font-semibold flex items-center justify-center shrink-0">{g.section.number}</span>
                         )}
-                      </div>
-                      
-                      {suggested && (
-                        <div className="text-xs text-gray-500 mb-3 flex items-center gap-1.5">
-                          <CheckCircle2 size={12} className="text-green-500" />
-                          Found in: <span className="font-medium text-gray-700">{source}</span>
+                        <span className="truncate">{g.section.title}</span>
+                      </h3>
+                      <p className="text-xs text-gray-400 mt-1 flex items-center gap-3">
+                        {g.filled.length > 0 && <span className="text-green-700">{g.filled.length} auto-filled</span>}
+                        {g.unknown.length > 0 && <span className="text-amber-700">{g.unknown.length} need input</span>}
+                        {g.filled.length === 0 && g.unknown.length === 0 && <span>No fields to fill</span>}
+                        {docCount > 0 && <span className="text-blue-700">{docCount} document{docCount === 1 ? '' : 's'}</span>}
+                      </p>
+                    </div>
+                    <button onClick={() => openDocsPanel(g.section.id)}
+                      className={`shrink-0 px-3 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                        panelOpen ? 'bg-blue-600 text-white' : 'bg-blue-50 text-blue-700 hover:bg-blue-100'}`}>
+                      <Paperclip size={13} /> Add relevant documents
+                    </button>
+                  </div>
+
+                  {(docCount > 0 || panelOpen) && (
+                    <div className="px-4 pt-3 pb-1">
+                      {docCount > 0 && (
+                        <div className="mb-2 space-y-1.5">
+                          {tree.filter(t => t.folder.docs.length > 0).map(({ folder, depth }) => (
+                            <div key={folder.id} style={{ paddingLeft: depth * 16 }}>
+                              <p className="text-[11px] font-medium text-gray-500 flex items-center gap-1 mb-1">
+                                <FolderOpen size={12} className="text-amber-500" /> {folder.name}
+                              </p>
+                              <div className="flex flex-wrap gap-1.5">
+                                {folder.docs.map(d => (
+                                  <span key={d.item_id} className="text-xs pl-2 pr-1 py-1 rounded-md bg-blue-50 text-blue-800 flex items-center gap-1.5">
+                                    <FileText size={12} /> {d.name}
+                                    <button onClick={() => removeSectionDoc(d.item_id)} title="Remove from this form's documents"
+                                      className="p-0.5 rounded hover:bg-blue-100 text-blue-500"><X size={12} /></button>
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
                         </div>
                       )}
-
-                      <div className="relative">
-                        <input
-                          type="text"
-                          className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all bg-white"
-                          placeholder={suggested ? `Accept suggestion or type manually...` : `Type manual answer...`}
-                          value={humanAnswers[fieldKey] || ''}
-                          onChange={(e) => setHumanAnswers(prev => ({ ...prev, [fieldKey]: e.target.value }))}
-                        />
-                        {suggested && (
-                          <button 
-                            onClick={() => setHumanAnswers(prev => ({ ...prev, [fieldKey]: suggested }))}
-                            className="absolute right-2 top-1.5 px-2 py-1 bg-purple-100 hover:bg-purple-200 text-purple-700 text-xs font-medium rounded-md transition-colors"
-                          >
-                            Use Suggestion
-                          </button>
-                        )}
-                      </div>
-                      <div className="mt-3 flex justify-end">
-                        <button onClick={() => saveAnswer(fieldLabel)}
-                          disabled={!humanAnswers[fieldKey]?.trim() || savingField === fieldLabel}
-                          className={`px-3 py-2 rounded-lg text-xs font-medium transition-colors ${
-                            savedFields.has(fieldLabel) ? 'bg-green-50 text-green-700' : 'bg-gray-100 hover:bg-brand-50 hover:text-brand-700 text-gray-600'
-                          }`}>
-                          {savingField === fieldLabel ? <Loader2 size={13} className="animate-spin" /> :
-                           savedFields.has(fieldLabel) ? '✓ Saved' : <Save size={13} />}
-                        </button>
-                      </div>
-                      <p className="text-xs text-gray-400 mt-1">Answer will be saved for future forms</p>
+                      {panelOpen && (
+                        <div className="p-3 mb-2 rounded-xl border border-blue-100 bg-blue-50/40 space-y-3">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-medium text-gray-600">Put into:</span>
+                            <select value={targets.some(t => t.value === docTarget) ? docTarget : '__section__'}
+                              onChange={e => setDocTarget(e.target.value)}
+                              className="flex-1 min-w-[220px] max-w-full px-2 py-1.5 border border-gray-200 rounded-lg text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20">
+                              {targets.map(t => <option key={t.value} value={t.value}>{t.label}</option>)}
+                            </select>
+                            <button onClick={() => addSubfolder(g.section)}
+                              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white border border-gray-200 hover:border-blue-300 flex items-center gap-1">
+                              <FolderPlus size={13} /> New sub-folder
+                            </button>
+                          </div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <label className={`px-3 py-2 rounded-lg text-xs font-medium bg-white border border-gray-200 hover:border-blue-300 cursor-pointer flex items-center gap-1.5 ${docsBusy ? 'opacity-60 pointer-events-none' : ''}`}>
+                              <Upload size={13} /> Upload from computer
+                              <input type="file" multiple className="hidden"
+                                onChange={e => { addSectionDocs(g.section, Array.from(e.target.files || []), []); e.target.value = '' }} />
+                            </label>
+                            <span className="text-xs text-gray-400">or pick from the File Cabinet:</span>
+                            {docsBusy && <Loader2 size={14} className="animate-spin text-blue-600" />}
+                          </div>
+                          <div className="relative">
+                            <Search size={14} className="absolute left-3 top-2.5 text-gray-400" />
+                            <input className="w-full pl-9 pr-3 py-2 border border-gray-200 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                              placeholder="Search File Cabinet (e.g. ISO 14001, safety policy)"
+                              value={cabinetSearch} onChange={e => searchCabinet(e.target.value)} />
+                          </div>
+                          <div className="max-h-56 overflow-y-auto divide-y divide-gray-100 bg-white rounded-lg border border-gray-100">
+                            {cabinetResults.length === 0 && (
+                              <p className="text-xs text-gray-400 p-3">{cabinetSearch ? 'No matching files.' : 'Type to search, or upload from your computer.'}</p>
+                            )}
+                            {cabinetResults.map(cf => {
+                              const tgt = targets.find(t => t.value === docTarget) || targets[0]
+                              const tgtFolder = tree.find(t => t.depth === tgt.path.length - 1 &&
+                                ((tgt.path.at(-1).key && t.folder.key === tgt.path.at(-1).key) || t.folder.name === tgt.path.at(-1).name))
+                              const already = !!tgtFolder && tgtFolder.folder.docs.some(d => d.file_id === cf.id)
+                              return (
+                                <label key={cf.id} className={`flex items-center gap-2 px-3 py-2 text-sm ${already ? 'opacity-50' : 'cursor-pointer hover:bg-gray-50'}`}>
+                                  <input type="checkbox" disabled={already}
+                                    checked={already || cabinetSelected.has(cf.id)}
+                                    onChange={() => setCabinetSelected(prev => { const n = new Set(prev); n.has(cf.id) ? n.delete(cf.id) : n.add(cf.id); return n })} />
+                                  <span className="flex-1 truncate">{cf.name}</span>
+                                  <span className="text-[11px] text-gray-400 shrink-0">{cf.category}</span>
+                                </label>
+                              )
+                            })}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button disabled={cabinetSelected.size === 0 || docsBusy}
+                              onClick={() => addSectionDocs(g.section, [], Array.from(cabinetSelected))}
+                              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50">
+                              Add selected ({cabinetSelected.size})
+                            </button>
+                            <button onClick={() => setDocsPanelFor(null)} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 hover:bg-gray-200 text-gray-600">
+                              Done
+                            </button>
+                            <span className="text-[11px] text-gray-400">Uploads are also saved to the File Cabinet. Folders are only created once they hold a document.</span>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+                  )}
+
+                  {g.filled.length > 0 && (
+                    <div className="divide-y divide-gray-50 px-4 py-2">
+                      {g.filled.map(([key, data], idx) => renderFilledRow(key, data, idx))}
+                    </div>
+                  )}
+                  {g.unknown.length > 0 && (
+                    <div className="space-y-3 p-4 pt-2">
+                      <p className="text-xs font-medium text-amber-700 flex items-center gap-1.5"><AlertCircle size={13} /> Needs your input</p>
+                      {g.unknown.map((f, idx) => renderUnknownField(f, idx))}
+                    </div>
+                  )}
+                </div>
+              )
+            })
+          })()}
 
           <div className="flex gap-3">
             <button onClick={saveAllAnswers} className="btn-primary">
@@ -1197,6 +1662,13 @@ export default function FillForm() {
             )}
             <button onClick={reset} className="btn-secondary"><RotateCcw size={16} />Start over</button>
           </div>
+        </div>
+
+        {/* The filled Excel, live: green = filled, red = still to fill, blue = what you typed */}
+        <div className="xl:sticky xl:top-4 h-[75vh] xl:h-[calc(100vh-2rem)] min-w-0">
+          <SheetPreview formId={result.form_id} overlay={previewOverlay} focusKey={focusKey}
+            refreshKey={`${(result.row_inserts || []).length}`} />
+        </div>
         </div>
       )}
 
@@ -1317,7 +1789,7 @@ export default function FillForm() {
                 const value = typeof data === 'object' && data !== null ? data.value : data;
                 return (
                   <div key={label} className="px-4 py-2.5 flex items-start justify-between gap-4 group">
-                    <p className="text-xs text-gray-400 w-56 shrink-0 pt-0.5">{label}</p>
+                    <p className="text-xs text-gray-400 w-56 shrink-0 pt-0.5">{displayLabel(label)}</p>
                     <p className="text-sm font-medium text-gray-900 flex-1">{value}</p>
                     <button onClick={() => { navigator.clipboard.writeText(value) }}
                       className="opacity-0 group-hover:opacity-100 text-gray-300 hover:text-gray-600 transition-opacity">

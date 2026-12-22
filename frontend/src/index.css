@@ -18,3 +18,9 @@
   .badge-blue { @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-blue-50 text-blue-700; }
   .badge-gray { @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-600; }
 }
+
+/* Roles: a user (not an admin) can't change master data. Add/edit/delete controls are hidden and
+   click-to-edit values are shown read-only. The server refuses these changes too. */
+.role-user [data-admin-only] { display: none !important; }
+.role-user [data-admin-edit] { pointer-events: none; cursor: default !important; }
+.role-user select[data-admin-edit] { appearance: none; -webkit-appearance: none; }

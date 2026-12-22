@@ -1,7 +1,9 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, Fragment } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { Plus, Search, Edit2, Trash2, Check, X, Upload, Database, Loader2, Building2, Briefcase, FileText } from 'lucide-react'
 import { companyApi, projectDataApi } from '../lib/api'
+import ContactPersonsCard, { isContactPerson1Key, isContactPerson2Key } from '../components/ContactPersonsCard'
+import { AddFinancialMetricForm, FinancialValueCell } from '../components/FinancialMetricEditors'
 
 export default function CompanyDB() {
   const [searchParams] = useSearchParams()
@@ -15,6 +17,7 @@ export default function CompanyDB() {
   // Financials state
   const [financials, setFinancials] = useState([])
   const [finYearFilter, setFinYearFilter] = useState('')
+  const [addingMetric, setAddingMetric] = useState(false)
   
   // Projects state
   const [projects, setProjects] = useState([])
@@ -366,18 +369,27 @@ export default function CompanyDB() {
         {activeTab === 'Fields' && (
           <div className="flex gap-2">
             {fields.length === 0 && (
-              <button onClick={seed} disabled={seeding} className="btn-primary">
+              <button data-admin-only onClick={seed} disabled={seeding} className="btn-primary">
                 {seeding ? <Loader2 size={15} className="animate-spin" /> : <Database size={15} />}
                 Load HTL Data
               </button>
             )}
-            <label className={`btn-secondary ${importing ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'}`}>
+            <label data-admin-only className={`btn-secondary ${importing ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'}`}>
               {importing ? <Loader2 size={15} className="animate-spin" /> : <Upload size={15} />}
               {importing ? 'Importing...' : 'Import Excel'}
               <input type="file" className="hidden" accept=".xlsx,.xls" onChange={handleImport} disabled={importing} />
             </label>
-            <button onClick={() => setAdding(true)} className="btn-primary">
+            <button data-admin-only onClick={() => setAdding(true)} className="btn-primary">
               <Plus size={15} />Add Field
+            </button>
+          </div>
+        )}
+
+        {/* Actions for Financials tab */}
+        {activeTab === 'Financials' && (
+          <div className="flex gap-2">
+            <button data-admin-only onClick={() => setAddingMetric(true)} className="btn-primary">
+              <Plus size={15} />Add Metric
             </button>
           </div>
         )}
@@ -385,7 +397,7 @@ export default function CompanyDB() {
         {/* Actions for Projects tab */}
         {activeTab === 'Project References' && (
           <div className="flex gap-2">
-            <label className={`btn-secondary ${importing ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'}`}>
+            <label data-admin-only className={`btn-secondary ${importing ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'}`}>
               {importing ? <Loader2 size={15} className="animate-spin" /> : <Upload size={15} />}
               {importing ? 'Importing...' : 'Import Excel'}
               <input type="file" className="hidden" accept=".xlsx,.xls" onChange={handleImportProjects} disabled={importing} />
@@ -556,8 +568,18 @@ export default function CompanyDB() {
             </div>
           ) : (
             <div className="space-y-6">
-              {Object.entries(groupedFields).map(([cat, catFields]) => (
-                <div key={cat} className="card overflow-hidden">
+              {Object.entries(groupedFields).map(([cat, allCatFields]) => {
+                // Contact Persons get their own card (Contact Person-1 per scope, Contact Person-2 typed per form).
+                // While searching, matching contact rows show in the plain table like any other field.
+                const contactCard = cat === 'Contact Persons' && !search
+                const catFields = contactCard
+                  ? allCatFields.filter(f => !isContactPerson1Key(f.field_key) && !isContactPerson2Key(f.field_key))
+                  : allCatFields
+                return (
+                <Fragment key={cat}>
+                {contactCard && <ContactPersonsCard fields={allCatFields} onChanged={loadAll} onDelete={deleteField} />}
+                {catFields.length > 0 && (
+                <div className="card overflow-hidden">
                   <div className="px-4 py-3 bg-gray-50 border-b border-gray-100">
                     <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wider">{cat}</h3>
                   </div>
@@ -612,8 +634,8 @@ export default function CompanyDB() {
                                 </>
                               ) : (
                                 <>
-                                  <button onClick={() => startEdit(field)} className="p-1 text-gray-400 hover:text-brand-600 hover:bg-brand-50 rounded"><Edit2 size={14} /></button>
-                                  <button onClick={() => deleteField(field.id)} className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded"><Trash2 size={14} /></button>
+                                  <button data-admin-only onClick={() => startEdit(field)} className="p-1 text-gray-400 hover:text-brand-600 hover:bg-brand-50 rounded"><Edit2 size={14} /></button>
+                                  <button data-admin-only onClick={() => deleteField(field.id)} className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded"><Trash2 size={14} /></button>
                                 </>
                               )}
                             </div>
@@ -623,19 +645,26 @@ export default function CompanyDB() {
                     </tbody>
                   </table>
                 </div>
-              ))}
+                )}
+                </Fragment>
+                )
+              })}
             </div>
           )}
         </>
       )}
 
       {/* FINANCIALS TAB */}
+      {!loading && activeTab === 'Financials' && addingMetric && (
+        <AddFinancialMetricForm years={distinctYears} financials={financials}
+          onSaved={() => { setAddingMetric(false); loadFinancials() }} onCancel={() => setAddingMetric(false)} />
+      )}
       {!loading && activeTab === 'Financials' && (
         financials.length === 0 ? (
           <div className="card p-16 text-center">
             <Building2 size={40} className="text-gray-200 mx-auto mb-4" />
             <p className="font-medium text-gray-700">No financial records</p>
-            <p className="text-sm text-gray-400 mt-1">Run the database seed scripts to import financial data</p>
+            <p className="text-sm text-gray-400 mt-1">Use "Add Metric" above to add a figure</p>
           </div>
         ) : (
           <div className="space-y-6">
@@ -646,25 +675,32 @@ export default function CompanyDB() {
                   <span className="text-xs text-gray-400">{yrFinancials.length} records</span>
                 </div>
                 <table className="w-full text-sm">
-                  <colgroup><col className="w-64" /><col /><col className="w-32" /><col className="w-48" /></colgroup>
+                  <colgroup><col className="w-64" /><col /><col className="w-32" /><col className="w-48" /><col className="w-12" /></colgroup>
                   <thead className="bg-white border-b border-gray-100 text-xs text-gray-500">
                     <tr>
                       <th className="px-4 py-2 text-left font-medium">Metric</th>
                       <th className="px-4 py-2 text-left font-medium">Value</th>
                       <th className="px-4 py-2 text-left font-medium">Category</th>
                       <th className="px-4 py-2 text-left font-medium">Source</th>
+                      <th></th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-50">
                     {yrFinancials.map(f => (
-                      <tr key={f.id} className="hover:bg-gray-50">
+                      <tr key={f.id} className="hover:bg-gray-50 group">
                         <td className="px-4 py-3 font-medium text-gray-900">{f.metric_label}</td>
                         <td className="px-4 py-3">
-                          <span className="text-gray-900">{f.value || '-'}</span>
-                          {f.unit && <span className="ml-1 text-gray-500 text-xs">{f.unit}</span>}
+                          <FinancialValueCell record={f} onSaved={loadFinancials} />
                         </td>
                         <td className="px-4 py-3 text-gray-500">{f.category}</td>
                         <td className="px-4 py-3 text-gray-400 text-xs truncate max-w-[150px]" title={f.source}>{f.source}</td>
+                        <td className="px-2 py-3">
+                          <button data-admin-only onClick={async () => {
+                            if (!confirm(`Delete ${f.metric_label} for ${f.fiscal_year}?`)) return
+                            await companyApi.deleteFinancialRecord(f.id); loadFinancials()
+                          }} title="Delete this metric"
+                            className="p-1 text-gray-300 hover:text-red-600 hover:bg-red-50 rounded opacity-0 group-hover:opacity-100"><Trash2 size={14} /></button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

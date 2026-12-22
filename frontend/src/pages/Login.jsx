@@ -14,7 +14,7 @@ export default function Login({ onLogin }) {
     try {
       const res = await authApi.login(username, password)
       setToken(res.data.access_token)
-      onLogin(res.data.username)
+      onLogin({ username: res.data.username, role: res.data.role || 'user' })
     } catch (err) {
       setError(err.response?.data?.detail || 'Login failed')
     } finally {

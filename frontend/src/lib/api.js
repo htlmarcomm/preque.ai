@@ -44,6 +44,11 @@ api.interceptors.response.use(
       clearToken()
       window.location.href = '/login'
     }
+    // 403: a user (not an admin) tried to change master data. Say so once, here, for every page.
+    if (err.response?.status === 403) {
+      const d = err.response?.data?.detail
+      alert(typeof d === 'string' ? d : 'Only an admin can do this.')
+    }
     return Promise.reject(err)
   }
 )
@@ -56,6 +61,14 @@ api.interceptors.response.use(
 export const authApi = {
   login: (username, password) => api.post('/api/auth/login', { username, password }),
   me: () => api.get('/api/auth/me'),
+}
+
+// Users and roles (admin only)
+export const usersApi = {
+  list: () => api.get('/api/auth/users'),
+  create: (data) => api.post('/api/auth/users', data),
+  update: (id, data) => api.put(`/api/auth/users/${id}`, data),
+  remove: (id) => api.delete(`/api/auth/users/${id}`),
 }
 
 // Fetches an authenticated GET endpoint and triggers a normal browser
@@ -115,6 +128,9 @@ export const companyApi = {
     return api.post('/api/company/project-references/bulk-import', fd)
   },
   getFinancialRecords: (category, year) => api.get('/api/company/financial-records', { params: { category, year } }),
+  createFinancialRecord: (data) => api.post('/api/company/financial-records', data),
+  updateFinancialRecord: (id, data) => api.put(`/api/company/financial-records/${id}`, data),
+  deleteFinancialRecord: (id) => api.delete(`/api/company/financial-records/${id}`),
   getProjectReferences: (params) => api.get('/api/company/project-references', { params }),
   getProjectReferenceFilterOptions: () => api.get('/api/company/project-references/filter-options'),
   exportProjectReferences: (ids) => downloadFile2Post('/api/company/project-references/export', { ids }, 'client_references.xlsx'),
@@ -142,15 +158,17 @@ export const docsApi = {
 
 // Agent
 export const agentApi = {
-  processExcel: (clientName, file) => {
+  processExcel: (clientName, file, contactScope = 'ALL') => {
     const fd = new FormData()
     fd.append('client_name', clientName)
+    fd.append('contact_scope', contactScope)
     fd.append('file', file)
     return api.post('/api/agent/process-excel', fd, { timeout: 600000 }) // 10 min — multi-sheet GPT-4o vision
   },
-  processImage: (clientName, file) => {
+  processImage: (clientName, file, contactScope = 'ALL') => {
     const fd = new FormData()
     fd.append('client_name', clientName)
+    fd.append('contact_scope', contactScope)
     fd.append('file', file)
     return api.post('/api/agent/process-image', fd, { timeout: 600000 }) // 10 min — GPT-4o vision
   },
@@ -162,6 +180,8 @@ export const agentApi = {
     fd.append('save_to_db', saveToDb ? 'true' : 'false')
     return api.post('/api/agent/save-learned-answer', fd)
   },
+  // (Re)fill a form's documents workspace: sheet / section / sub-item folders + matching documents
+  buildDocumentsFolder: (formId) => api.post(`/api/agent/forms/${formId}/build-documents-folder`, null, { timeout: 180000 }),
   processRfpQuestionnaire: (clientName, file) => {
     const fd = new FormData()
     fd.append('client_name', clientName)
@@ -177,8 +197,22 @@ export const agentApi = {
 export const formsApi = {
   history: () => api.get('/api/forms/history'),
   get: (id) => api.get(`/api/forms/${id}`),
+  editField: (id, key, value, label) => api.post(`/api/forms/${id}/edit-field`, { key, value, label }),
+  sections: (id) => api.get(`/api/forms/${id}/sections`),
+  setInternalRef: (id, ref) => api.post(`/api/forms/${id}/internal-ref`, ref),
+  saveAnswers: (id, answers) => api.post(`/api/forms/${id}/answers`, { answers, learn: true }),
+  addSectionDocuments: (id, section, files = [], fileIds = [], path = []) => {
+    const fd = new FormData()
+    fd.append('section', section)
+    fd.append('path', JSON.stringify(path))
+    fd.append('file_ids', fileIds.join(','))
+    files.forEach(f => fd.append('files', f))
+    return api.post(`/api/forms/${id}/sections/documents`, fd)
+  },
+  removeSectionDocument: (id, itemId) => api.delete(`/api/forms/${id}/sections/documents/${itemId}`),
   download: (id, filename) => downloadFile(`/api/forms/${id}/download`, filename),
   preview: (id) => api.get(`/api/forms/${id}/preview`),
+  sheetView: (id) => api.get(`/api/forms/${id}/sheet-view`, { timeout: 120000 }),
   exportToGoogleSheets: (id, recipientEmail) => {
     const formData = new FormData()
     if (recipientEmail) formData.append('recipient_email', recipientEmail)
@@ -212,6 +246,9 @@ export const workspaceApi = {
   list: () => api.get('/api/workspace/'),
   create: (data) => api.post('/api/workspace/', data),
   update: (id, data) => api.put(`/api/workspace/${id}`, data),
+  delete: (id) => api.delete(`/api/workspace/${id}`),
+  filesStatus: (id) => api.get(`/api/workspace/${id}/files-status`),
+  downloadZip: (id, name) => downloadFile(`/api/workspace/${id}/download-zip`, `${(name || 'Workspace').replace(/[\\/:*?"<>|]+/g, ' ').trim()}.zip`),
   export: (id) => api.post(`/api/workspace/${id}/export`),
   import: (data) => api.post('/api/workspace/import', data),
 }
@@ -237,12 +274,15 @@ export const subcontractorsApi = {
 }
 
 export const projectDataApi = {
-  importExcel: (file) => {
+  importExcel: (file, replace = false) => {
     const fd = new FormData()
     fd.append('file', file)
-    return api.post('/api/project-data/import', fd)
+    return api.post('/api/project-data/import', fd, { params: { replace }, timeout: 300000 })
   },
+  deleteFile: (sourceFile) => api.delete(`/api/project-data/files/${encodeURIComponent(sourceFile)}`),
   getFiles: () => api.get('/api/project-data/files'),
+  // The sheet to open first for a PQ project table (its industry's sheet; ongoing ones first)
+  suggestSheet: (params) => api.get('/api/project-data/suggest-sheet', { params }),
   getSheetRecords: (sourceFile, sourceSheet, params) =>
     api.get(`/api/project-data/files/${encodeURIComponent(sourceFile)}/sheets/${encodeURIComponent(sourceSheet)}/records`, { params }),
   getSheetFilters: (sourceFile, sourceSheet) =>

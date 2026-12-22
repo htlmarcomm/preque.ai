@@ -19,3 +19,13 @@ backend/google-credentials.json
 *.pem
 *.key
 backend/static/
+
+# Company data must never be pushed: project workbooks, imports, backups
+backend/data_sources/*.xlsx
+backend/data_sources/*.xlsm
+backend/data_sources/_replaced/
+*.bak*
+*.xlsx
+!frontend/**/*.xlsx
+Claude outputs/
+.github/modernize/

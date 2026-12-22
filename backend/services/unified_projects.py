@@ -3,7 +3,9 @@
 Sources (earlier sources win on conflicting fields, later ones only fill blanks):
   1. HTL_Sector_Wise_Register.xlsx   (data_sources/)  -- project-level master
   2. File Cabinet "Project Registry" files (uploads/project_files/)
-  3. HTL_Projects_Consolidated.xlsx  (data_sources/)  -- client-level rollup
+  3. Any other project workbook put in data_sources/ (e.g. HTL_Projects_Automation.xlsx) -- adds the
+     projects that are new and fills the blanks of the ones already there
+  4. HTL_Projects_Consolidated.xlsx  (data_sources/)  -- client-level rollup
 """
 import glob
 import os
@@ -383,6 +385,124 @@ def read_consolidated(path):
                    source=dict(file="HTL_Projects_Consolidated.xlsx", sheet="Consolidated Master"))
 
 
+# --- extra project workbooks dropped into data_sources/ ----------------------
+
+KNOWN_SOURCES = {"HTL_Sector_Wise_Register.xlsx", "HTL_Projects_Consolidated.xlsx", "Master data for projects BIRA.xlsx"}
+# Workbooks with one master sheet: only these sheets are read (the per-sector sheets repeat the master)
+MASTER_SHEETS = ["New Projects", "HTL Final Consolidated Master"]
+CONTACT_SHEETS = ["Client References"]
+SKIP_SHEET_RE = re.compile(r"log|pq form|top projects|automation", re.I)
+# Status-tracker sheets ("Ongoing projects": Project Title ... Status(Ongoing/ Closed/ Complete)) are read
+# next to the master sheets: their status is the latest word on a project and overrides the master's.
+STATUS_SHEET_RE = re.compile(r"on-?going|status", re.I)
+
+
+def extra_sources():
+    """Project workbooks in data_sources/ other than the three built-in ones."""
+    out = []
+    for p in sorted(glob.glob(os.path.join(DATA_DIR, "*.xls[xm]"))):
+        name = os.path.basename(p)
+        if name not in KNOWN_SOURCES and not name.startswith("~$"):
+            out.append(p)
+    return out
+
+
+def _find_header(rows, scan=10):
+    for i, r in enumerate(rows[:scan]):
+        h = [(_s(x) or "").lower() for x in r]
+        if any("project name" in x or "project title" in x for x in h) or (any("client name" in x for x in h) and
+                                                   any(("value" in x or "area" in x or "city" in x) for x in h)):
+            return i
+    return None
+
+
+def _status(v):
+    t = (_s(v) or "").lower()
+    if not t:
+        return None
+    if "ongoing" in t or "on going" in t or "in progress" in t or "wip" in t:
+        return "Ongoing"
+    if "closed" in t or "complet" in t or "handed" in t:
+        return "Completed"
+    if len(t.split()) > 3:
+        return None                     # a note typed in the status column ("I will confirm ..."), not a status
+    return t.title()
+
+
+def read_project_workbook(path):
+    """A generic project table: one row per project, headings such as Client Name, Project Name, Sector,
+    City, Scope, Area, Value, Start / End Date, Status, PMC ... (any order, found by name)."""
+    fname = os.path.basename(path)
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    names = [ws.title for ws in wb.worksheets if getattr(ws, "sheet_state", "visible") == "visible"]
+    masters = [s for s in MASTER_SHEETS if s in names]
+    sheets = masters or [s for s in names if not SKIP_SHEET_RE.search(s) and s not in CONTACT_SHEETS]
+    if masters:
+        sheets = sheets + [s for s in names if s not in sheets and STATUS_SHEET_RE.search(s)
+                           and not SKIP_SHEET_RE.search(s)]
+    for sheet in sheets:
+        tracker = sheet not in masters and bool(STATUS_SHEET_RE.search(sheet))
+        rows = list(wb[sheet].iter_rows(values_only=True))
+        h = _find_header(rows)
+        if h is None:
+            continue
+        src = dict(file=fname, sheet=sheet.strip())
+        for d in _dicts(rows, h):
+            client = _s(_col(d, "client name"))
+            name = _s(_col(d, "project name")) or _s(_col(d, "project title")) or client
+            if not name or (client and norm(name) == norm(client) and re.fullmatch(r"[\d.\s]+", name)):
+                continue
+            if norm(name) in ("sr no", "client name", "project name"):
+                continue                                       # a repeated heading row
+            city_raw = _s(_col(d, "city")) or _s(_col(d, "branch")) or _s(_col(d, "site location")) or \
+                _s(_col(d, "region"))
+            val = _num(_col(d, "total project value")) or _num(_col(d, "contract value at end")) or \
+                _num(_col(d, "contract value at start")) or _num(_col(d, "total value")) or \
+                _num(_col(d, "project value")) or _num(_col(d, "contract value"))
+            sec_raw = _s(_col(d, "job sector")) or _s(_col(d, "sector"))
+            stake = _s(_col(d, "stakeholder"))
+            pmc = _s(_col(d, "pmc"))
+            if not pmc and stake:
+                m = re.search(r"PMC:\s*([^;|]+)", stake)
+                pmc = m.group(1).strip() if m else None
+            yield dict(
+                project_name=name, client_name=client, third_party=_s(_col(d, "third party")),
+                sector_raw=sec_raw, sector=norm_sector(_col(d, "sector") or sec_raw or sheet),
+                scope=norm_scope(_col(d, "scope")) or norm_scope(_col(d, "project category")),
+                city=norm_city(city_raw) or (city_raw.title() if city_raw and len(city_raw) <= 30 else None),
+                location=_s(_col(d, "location")),
+                area_sqft=parse_area(_col(d, "area")), value_cr=to_cr(val, "inr"),
+                start_date=parse_date(_col(d, "start date")), end_date=parse_date(_col(d, "end date")),
+                status=_status(_col(d, "project status")) or _status(_col(d, "status")),
+                pmc=pmc, consultant=_s(_col(d, "consultant")), architect=_s(_col(d, "architect")),
+                manager=_s(_col(d, "manager")),
+                source=src, status_tracker=tracker,
+            )
+
+
+def read_workbook_contacts(path):
+    """Client reference contacts (Client Name, Project Name, Contact Person, Designation, Email, Phone)."""
+    fname = os.path.basename(path)
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    for sheet in [s for s in CONTACT_SHEETS if s in wb.sheetnames]:
+        rows = list(wb[sheet].iter_rows(values_only=True))
+        h = _find_header(rows)
+        if h is None:
+            continue
+        for d in _dicts(rows, h):
+            name = _s(_col(d, "project name")) or _s(_col(d, "client name"))
+            person = _s(_col(d, "contact person"))
+            if not name or not person:
+                continue
+            phone = _s(_col(d, "phone"))
+            yield dict(project_name=name, client_name=_s(_col(d, "client name")), contact_name=person,
+                       contact_designation=_s(_col(d, "designation")), contact_email=_s(_col(d, "email")),
+                       contact_phone=re.sub(r"\.0$", "", phone) if phone else None,
+                       location=_s(_col(d, "location")), city=norm_city(_col(d, "location")),
+                       area_sqft=parse_area(_col(d, "area")), value_cr=to_cr(_num(_col(d, "project value")), "inr"),
+                       source=dict(file=fname, sheet=sheet))
+
+
 # --- merge -------------------------------------------------------------------
 
 FILL_FIELDS = ["client_name", "third_party", "sector", "sector_raw", "scope", "city", "location", "area_sqft", "value_cr",
@@ -428,7 +548,13 @@ def build_records():
                         break
                 if hit:
                     break
+        tracker = rec.pop("status_tracker", False)
         if hit:
+            # Status: a status-tracker sheet has the latest word; and a project marked Complete / Closed
+            # anywhere is complete (a project doesn't go back to Ongoing), so Completed beats Ongoing.
+            st = rec.get("status")
+            if st and (tracker or (st == "Completed" and hit.get("status") in (None, "", "Ongoing", "Unknown"))):
+                hit["status"] = st
             for f in FILL_FIELDS:
                 if hit.get(f) in (None, "") and rec.get(f) not in (None, ""):
                     hit[f] = rec[f]
@@ -454,6 +580,16 @@ def build_records():
         add(rec)
     for rec in contacts:
         add(rec)
+    for path in extra_sources():
+        n0 = stats["rows_read"]
+        try:
+            for rec in read_project_workbook(path):
+                add(rec)
+            for rec in read_workbook_contacts(path):
+                add(rec)
+        except Exception as e:
+            print(f"[Unified projects] could not read {os.path.basename(path)}: {e}")
+        stats.setdefault("extra_files", {})[os.path.basename(path)] = stats["rows_read"] - n0
     if os.path.exists(con):
         for rec in read_consolidated(con):
             add(rec)
@@ -513,10 +649,21 @@ def apply_bira_master(out):
     return {"bira_updated": updated, "bira_new": new}
 
 
+def no_dates_not_ongoing(out):
+    """A project with neither a start nor an end date can't be shown as Ongoing: its status is Unknown."""
+    n = 0
+    for r in out:
+        if r.get("status") == "Ongoing" and not r.get("start_date") and not r.get("end_date"):
+            r["status"] = "Unknown"
+            n += 1
+    return n
+
+
 def rebuild(db):
     from models.database import UnifiedProject
     out, stats = build_records()
     stats.update(apply_bira_master(out))
+    stats["ongoing_without_dates_set_unknown"] = no_dates_not_ongoing(out)
     keep = {p.dedupe_key for p in db.query(UnifiedProject).filter(UnifiedProject.selected_for_deck.is_(True)).all()}
     db.query(UnifiedProject).delete()
     for r in out:

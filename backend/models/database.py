@@ -35,6 +35,7 @@ class User(Base):
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String(100), unique=True, index=True, nullable=False)
     password_hash = Column(String(300), nullable=False)
+    role = Column(String(20), default="user")   # "admin": manages users and master data; "user": fills PQs
     created_at = Column(DateTime, default=datetime.utcnow)
     last_login = Column(DateTime, nullable=True)
 
@@ -79,6 +80,7 @@ class FilledForm(Base):
     doc_checklist = Column(JSON)  # list of docs to attach
     fill_sources = Column(JSON, default=dict)  # "Sheet!Cell" -> "alias_match" | "gpt4o_vision" | "human"
     pending_project_tables = Column(JSON, default=list)
+    contact_scope = Column(String(20))  # MEP / HVAC / ALL chosen at upload: the service the PQ is for
     row_inserts = Column(JSON, default=list)   # rows added to project tables: [{"sheet","after_row","count","template_row"}], applied in order when the file is written
     created_at = Column(DateTime, default=datetime.utcnow)
 

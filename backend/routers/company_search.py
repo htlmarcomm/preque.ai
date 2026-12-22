@@ -104,6 +104,75 @@ def get_financial_records(
         query = query.filter(FinancialRecord.fiscal_year == year)
     return query.all()
 
+
+# ── Add / edit / delete financial metrics (Financials tab) ─────────────────
+class FinancialRecordIn(BaseModel):
+    fiscal_year: str
+    metric_label: str
+    value: Optional[str] = ""
+    unit: Optional[str] = None
+    category: Optional[str] = None
+    source: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class FinancialRecordUpdate(BaseModel):
+    value: Optional[str] = None
+    unit: Optional[str] = None
+    metric_label: Optional[str] = None
+    category: Optional[str] = None
+    source: Optional[str] = None
+    notes: Optional[str] = None
+
+
+def _metric_key(label: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", (label or "").lower()).strip("_")[:100]
+
+
+@router.post("/financial-records")
+def create_financial_record(data: FinancialRecordIn, db: Session = Depends(get_db)):
+    year = (data.fiscal_year or "").strip()
+    label = (data.metric_label or "").strip()
+    if not year or not label:
+        raise HTTPException(400, "Fiscal year and metric name are required.")
+    key = _metric_key(label)
+    if db.query(FinancialRecord).filter(FinancialRecord.fiscal_year == year,
+                                        FinancialRecord.metric_key == key).first():
+        raise HTTPException(400, f"'{label}' already exists for {year}. Edit its value instead.")
+    rec = FinancialRecord(fiscal_year=year, metric_key=key, metric_label=label,
+                          value=(data.value or "").strip(), unit=(data.unit or None),
+                          category=(data.category or "Balance Sheet"), source=(data.source or "Added in Company Data"),
+                          notes=data.notes)
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    return rec
+
+
+@router.put("/financial-records/{record_id}")
+def update_financial_record(record_id: int, data: FinancialRecordUpdate, db: Session = Depends(get_db)):
+    rec = db.query(FinancialRecord).filter(FinancialRecord.id == record_id).first()
+    if not rec:
+        raise HTTPException(404, "Financial record not found")
+    changes = data.dict(exclude_none=True)
+    if "metric_label" in changes:
+        changes["metric_key"] = _metric_key(changes["metric_label"])
+    for k, v in changes.items():
+        setattr(rec, k, v.strip() if isinstance(v, str) else v)
+    db.commit()
+    db.refresh(rec)
+    return rec
+
+
+@router.delete("/financial-records/{record_id}")
+def delete_financial_record(record_id: int, db: Session = Depends(get_db)):
+    rec = db.query(FinancialRecord).filter(FinancialRecord.id == record_id).first()
+    if not rec:
+        raise HTTPException(404, "Financial record not found")
+    db.delete(rec)
+    db.commit()
+    return {"deleted": record_id}
+
 @router.get("/project-references")
 def get_project_references(
     search: Optional[str] = None,

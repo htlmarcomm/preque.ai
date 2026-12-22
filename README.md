@@ -48,7 +48,7 @@ cp .env.example .env
 # Edit .env: set OPENAI_API_KEY=ghp_... (GitHub Models token)
 
 # Create virtual environment
-python -m venv venv
+python -m venv venv 
 source venv/bin/activate        # Mac/Linux
 # OR: venv\Scripts\activate     # Windows
 
@@ -66,7 +66,6 @@ The API runs at http://localhost:8000
 Swagger docs at http://localhost:8000/docs
 
 ---
-
 ### 2. Frontend
 
 ```bash

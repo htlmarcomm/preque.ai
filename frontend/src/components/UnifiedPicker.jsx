@@ -36,6 +36,7 @@ export default function UnifiedPicker({ table, selected, setSelected, cap }) {
         // The form's wording ("MEP works") rarely matches the register's scope labels (VRV, Fitout, ...),
         // so the scope hint is not applied automatically; it would hide most projects.
         scope: '',
+        city: '',
         year_from: yearsBack ? String(new Date().getFullYear() - yearsBack) : '',
         min_value: '',
         sort: 'value_desc',
@@ -46,7 +47,7 @@ export default function UnifiedPicker({ table, selected, setSelected, cap }) {
   const params = useMemo(() => {
     if (!f) return null
     const p = { page, page_size: 50, sort: f.sort, level: 'project', keep_unknown_year: true }
-    for (const k of ['q', 'status', 'sector', 'scope', 'year_from', 'min_value']) if (f[k] !== '') p[k] = f[k]
+    for (const k of ['q', 'status', 'sector', 'scope', 'city', 'year_from', 'min_value']) if (f[k] !== '') p[k] = f[k]
     return p
   }, [f, page])
 
@@ -108,6 +109,7 @@ export default function UnifiedPicker({ table, selected, setSelected, cap }) {
         </select>
         <Sel k="sector" label="All categories" values={opts.sector} />
         <Sel k="scope" label="All scopes" values={opts.scope} />
+        <Sel k="city" label="All locations" values={opts.city} />
         <Sel k="year_from" label="From year" values={opts.year} />
         <input type="number" min="0" step="0.5" value={f.min_value} onChange={(e) => set('min_value', e.target.value)} placeholder="Min ₹ Cr" className="input text-xs py-1 w-24" />
         <select className="input text-xs py-1" value={f.sort} onChange={(e) => set('sort', e.target.value)}>

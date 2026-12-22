@@ -9,6 +9,8 @@ ADDED_COLUMNS = [
     ("project_references", "third_party", "VARCHAR(200)"),
     ("project_references", "notes", "TEXT"),
     ("filled_forms", "row_inserts", "JSON"),
+    ("filled_forms", "contact_scope", "VARCHAR(20)"),
+    ("users", "role", "VARCHAR(20)"),
     ("unified_projects", "capacity", "VARCHAR(100)"),
     ("unified_projects", "project_type", "VARCHAR(100)"),
     ("unified_projects", "remarks", "VARCHAR(100)"),

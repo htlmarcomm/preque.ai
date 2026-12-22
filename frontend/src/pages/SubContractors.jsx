@@ -90,12 +90,12 @@ export default function SubContractors() {
           <p className="text-sm text-gray-500 mt-1">{subcontractors.length} registered subcontractors</p>
         </div>
         <div className="flex gap-2">
-          <label className={`btn-secondary ${importing ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'}`}>
+          <label data-admin-only className={`btn-secondary ${importing ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'}`}>
             {importing ? <Loader2 size={15} className="animate-spin" /> : <Upload size={15} />}
             {importing ? 'Importing...' : 'Import CSV/Excel'}
             <input type="file" className="hidden" accept=".csv,.xlsx,.xls" onChange={handleImport} disabled={importing} />
           </label>
-          <button onClick={() => setAdding(true)} className="btn-primary">
+          <button data-admin-only onClick={() => setAdding(true)} className="btn-primary">
             <Plus size={15} />Add Subcontractor
           </button>
         </div>
@@ -183,10 +183,10 @@ export default function SubContractors() {
                       </td>
                       <td className="px-4 py-3 align-top text-right">
                         <div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                          <button onClick={() => startEdit(sub)} className="p-1.5 text-gray-400 hover:text-brand-600 rounded-md hover:bg-brand-50 transition-colors" title="Edit">
+                          <button data-admin-only onClick={() => startEdit(sub)} className="p-1.5 text-gray-400 hover:text-brand-600 rounded-md hover:bg-brand-50 transition-colors" title="Edit">
                             <Edit2 size={14} />
                           </button>
-                          <button onClick={() => deleteSub(sub.id)} className="p-1.5 text-gray-400 hover:text-red-600 rounded-md hover:bg-red-50 transition-colors" title="Delete">
+                          <button data-admin-only onClick={() => deleteSub(sub.id)} className="p-1.5 text-gray-400 hover:text-red-600 rounded-md hover:bg-red-50 transition-colors" title="Delete">
                             <Trash2 size={14} />
                           </button>
                         </div>

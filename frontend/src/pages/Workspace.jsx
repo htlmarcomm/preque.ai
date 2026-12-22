@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
-import { Folder, File, Plus, X, UploadCloud, ChevronRight, Archive, Send, Edit, Clock, HardDrive, CheckCircle2 } from 'lucide-react'
-import { workspaceApi, projectFilesApi } from '../lib/api'
+import { Folder, File, Plus, X, UploadCloud, ChevronRight, Archive, Send, Edit, Clock, HardDrive, CheckCircle2, Trash2, FolderPlus, Download, Wand2 } from 'lucide-react'
+import { workspaceApi, projectFilesApi, agentApi } from '../lib/api'
 
 export default function Workspace() {
   const [packages, setPackages] = useState([])
@@ -68,22 +68,86 @@ export default function Workspace() {
     fetchPackages()
   }
 
+  const [zipping, setZipping] = useState(null)
+  const downloadZip = async (pkg, saveFirst = false) => {
+    if (!pkg?.id) { alert('Save the workspace first.'); return }
+    setZipping(pkg.id)
+    try {
+      if (saveFirst) await workspaceApi.update(pkg.id, pkg)      // so the ZIP matches what's on screen
+      const st = (await workspaceApi.filesStatus(pkg.id)).data
+      if (st.total > 0 && st.available === 0) {
+        alert(`None of this workspace's ${st.total} documents have their file on this server, so the ZIP would only hold empty folders.\n\n` +
+          'If this is a local copy of the live site, download the files once with:\n' +
+          '  .venv\\Scripts\\python.exe pull_live_data.py --files-only\n(run in the backend folder), then try again.')
+        return
+      }
+      await workspaceApi.downloadZip(pkg.id, pkg.name)
+      if (st.missing?.length) alert(`Downloaded. These documents have no file on this server and were left out: ${st.missing.join(', ')}`)
+    } catch (e) {
+      let msg = e.message
+      try { msg = JSON.parse(await e.response?.data?.text?.())?.detail || msg } catch { /* not JSON */ }
+      alert(msg || 'Could not download the ZIP.')
+    } finally { setZipping(null) }
+  }
+
+  // Workspaces made from a filled form can be filled automatically: one folder per sheet, sub-folders
+  // for its sections and sub-items, and the File Cabinet documents each one asks for. Documents and
+  // folders added by hand are kept; the ones added automatically before are refreshed.
+  const [autoFilling, setAutoFilling] = useState(false)
+  const autoFillDocuments = async () => {
+    const formId = activePackage?.data?.source_form_id
+    if (!formId || !activePackage?.id) return
+    setAutoFilling(true)
+    try {
+      await workspaceApi.update(activePackage.id, activePackage)     // keep any edits made on screen
+      const r = await agentApi.buildDocumentsFolder(formId)
+      const res = await workspaceApi.list()
+      setPackages(res.data)
+      const fresh = res.data.find(p => p.id === activePackage.id)
+      if (fresh) setActivePackage(fresh)
+      const missing = r.data?.missing || []
+      if (missing.length) alert(`Documents filled. Not in the File Cabinet yet: ${missing.join(', ')}. Their folders are left empty for you to upload into.`)
+    } catch (e) {
+      alert(e.response?.data?.detail || e.message || 'Could not fill the documents.')
+    } finally { setAutoFilling(false) }
+  }
+
+  const deletePackage = async (pkg) => {
+    if (!pkg?.id) { setActivePackage(null); return }       // unsaved new package: just close it
+    const extra = pkg.status === 'Exported' ? '\n\nFiles already exported to SharePoint will stay there.' : ''
+    if (!window.confirm(`Delete the workspace "${pkg.name}"?\n\nThis can't be undone. The documents themselves stay in the File Cabinet.${extra}`)) return
+    try {
+      await workspaceApi.delete(pkg.id)
+      setPackages(prev => prev.filter(p => p.id !== pkg.id))
+      if (activePackage?.id === pkg.id) setActivePackage(null)
+    } catch (e) {
+      alert(e.response?.data?.detail || e.message || 'Could not delete the workspace.')
+    }
+  }
+
   const exportPackage = async () => {
     if (!exportTarget) return alert("Please provide a target SharePoint URL")
     
-    // First save the package with the new target URL
-    const pkgToSave = { ...activePackage, target_sharepoint_url: exportTarget }
-    const isNew = !pkgToSave.id
-    const saveRes = isNew ? await workspaceApi.create(pkgToSave) : await workspaceApi.update(pkgToSave.id, pkgToSave)
-    const savedPkg = saveRes.data
+    try {
+      // First save the package with the new target URL
+      const pkgToSave = { ...activePackage, target_sharepoint_url: exportTarget }
+      const isNew = !pkgToSave.id
+      const saveRes = isNew ? await workspaceApi.create(pkgToSave) : await workspaceApi.update(pkgToSave.id, pkgToSave)
+      const savedPkg = saveRes.data
 
-    // Then trigger export
-    const exportRes = await workspaceApi.export(savedPkg.id)
+      // Then trigger export
+      const exportRes = await workspaceApi.export(savedPkg.id)
 
-    setActivePackage(exportRes.data)
-    fetchPackages()
-    setShowExportModal(false)
-    alert("Package successfully exported to SharePoint!")
+      setActivePackage(exportRes.data)
+      fetchPackages()
+      setShowExportModal(false)
+      const failed = exportRes.data?.data?.export_failed || []
+      alert(failed.length
+        ? `Exported to SharePoint, but these documents could not be uploaded: ${failed.join(', ')}`
+        : 'Package successfully exported to SharePoint!')
+    } catch (e) {
+      alert('Export to SharePoint failed: ' + (e.response?.data?.detail || e.message))
+    }
   }
 
   const handleImportSubmit = async () => {
@@ -111,6 +175,7 @@ export default function Workspace() {
 
   const handleDrop = (e, folderId) => {
     e.preventDefault()
+    e.stopPropagation()          // nested folders: only the innermost one takes the file
     const dataString = e.dataTransfer.getData('application/json')
     if (!dataString) return
     const data = JSON.parse(dataString)
@@ -138,10 +203,10 @@ export default function Workspace() {
     e.preventDefault()
   }
 
-  const addFolder = () => {
-    const folderName = prompt("Folder name:")
+  const addFolder = (parentId = null) => {
+    const folderName = prompt(parentId ? "Sub-folder name:" : "Folder name:")
     if (!folderName) return
-    const newFolder = { id: `folder_${Date.now()}`, name: folderName, parentId: null }
+    const newFolder = { id: `folder_${Date.now()}`, name: folderName, parentId }
     setActivePackage(prev => ({
       ...prev,
       data: { ...prev.data, folders: [...prev.data.folders, newFolder] }
@@ -156,14 +221,68 @@ export default function Workspace() {
   }
   
   const removeFolder = (folderId) => {
-    setActivePackage(prev => ({
-      ...prev,
-      data: { 
-        ...prev.data, 
-        folders: prev.data.folders.filter(f => f.id !== folderId),
-        items: prev.data.items.filter(i => i.folderId !== folderId)
+    setActivePackage(prev => {
+      const folders = prev.data.folders || []
+      // the folder and everything inside it
+      const gone = new Set([folderId])
+      let grew = true
+      while (grew) {
+        grew = false
+        folders.forEach(f => { if (f.parentId && gone.has(f.parentId) && !gone.has(f.id)) { gone.add(f.id); grew = true } })
       }
-    }))
+      return {
+        ...prev,
+        data: {
+          ...prev.data,
+          folders: folders.filter(f => !gone.has(f.id)),
+          items: (prev.data.items || []).filter(i => !gone.has(i.folderId))
+        }
+      }
+    })
+  }
+
+  // Folders form a tree (parentId); a folder whose parent is missing shows at the top level.
+  const folderList = activePackage?.data?.folders || []
+  const folderIds = new Set(folderList.map(f => f.id))
+  const childrenOf = (parentId) => folderList.filter(f => parentId ? f.parentId === parentId : (!f.parentId || !folderIds.has(f.parentId)))
+  const renderFolder = (folder, depth = 0) => {
+    const items = (activePackage?.data?.items || []).filter(i => i.folderId === folder.id)
+    const kids = childrenOf(folder.id)
+    return (
+      <div
+        key={folder.id}
+        onDrop={(e) => handleDrop(e, folder.id)}
+        onDragOver={handleDragOver}
+        style={{ background: 'white', border: '1px solid #cbd5e1', borderRadius: 8, overflow: 'hidden', flexShrink: 0 }}
+      >
+        <div style={{ background: depth === 0 ? '#f1f5f9' : '#f8fafc', padding: depth === 0 ? '12px 16px' : '8px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #e2e8f0', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: depth === 0 ? 600 : 500, fontSize: depth === 0 ? 15 : 13, color: '#0f172a', minWidth: 0 }}>
+            <Folder size={depth === 0 ? 18 : 15} color="#f59e0b" style={{ flexShrink: 0 }} />
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{folder.name}</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+            <button onClick={() => addFolder(folder.id)} title="New sub-folder" style={{ background: 'none', border: 'none', color: '#4f46e5', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 3, fontSize: 12 }}>
+              <FolderPlus size={15} /> Sub-folder
+            </button>
+            <button onClick={() => removeFolder(folder.id)} title="Remove this folder and everything in it" style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer' }}><X size={16} /></button>
+          </div>
+        </div>
+        <div style={{ padding: depth === 0 ? 16 : 12, minHeight: kids.length ? 0 : 50, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {items.map(item => (
+            <div key={item.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                <File size={14} color="#64748b" /> {item.file.name}
+              </div>
+              <button onClick={() => removeItem(item.id)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}><X size={14} /></button>
+            </div>
+          ))}
+          {kids.map(k => renderFolder(k, depth + 1))}
+          {items.length === 0 && kids.length === 0 && (
+            <div style={{ fontSize: 13, color: '#94a3b8', fontStyle: 'italic', textAlign: 'center', padding: 10 }}>Drag files here</div>
+          )}
+        </div>
+      </div>
+    )
   }
 
   if (activePackage) {
@@ -185,6 +304,17 @@ export default function Workspace() {
             </span>
           </div>
           <div style={{ display: 'flex', gap: 12 }}>
+            {activePackage.id && activePackage.data?.source_form_id && (
+              <button onClick={autoFillDocuments} disabled={autoFilling} title="Make the sheet / section folders of this form and put in the documents it asks for. Anything you added by hand is kept." style={{ padding: '8px 16px', background: 'white', color: '#0f172a', border: '1px solid #cbd5e1', borderRadius: 6, cursor: 'pointer', fontWeight: 500, display: 'flex', alignItems: 'center', gap: 8, opacity: autoFilling ? 0.6 : 1 }}>
+                <Wand2 size={16} /> {autoFilling ? 'Filling…' : 'Auto-fill documents'}
+              </button>
+            )}
+            <button onClick={() => downloadZip(activePackage, true)} disabled={zipping === activePackage.id} title="Download this workspace as a ZIP, folders included" style={{ padding: '8px 16px', background: 'white', color: '#0f172a', border: '1px solid #cbd5e1', borderRadius: 6, cursor: 'pointer', fontWeight: 500, display: 'flex', alignItems: 'center', gap: 8, opacity: zipping === activePackage.id ? 0.6 : 1 }}>
+              <Download size={16} /> {zipping === activePackage.id ? 'Preparing…' : 'Download ZIP'}
+            </button>
+            <button onClick={() => deletePackage(activePackage)} title="Delete this workspace" style={{ padding: '8px 16px', background: 'white', color: '#dc2626', border: '1px solid #fecaca', borderRadius: 6, cursor: 'pointer', fontWeight: 500, display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Trash2 size={16} /> Delete
+            </button>
             <button onClick={savePackage} style={{ padding: '8px 16px', background: '#f1f5f9', color: '#0f172a', border: 'none', borderRadius: 6, cursor: 'pointer', fontWeight: 500, display: 'flex', alignItems: 'center', gap: 8 }}>
               <HardDrive size={16} /> Save Draft
             </button>
@@ -246,40 +376,22 @@ export default function Workspace() {
                   style={{ fontSize: 14, padding: '4px 8px', border: '1px solid #cbd5e1', borderRadius: 4 }}
                   placeholder="Client Name..."
                 />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: 0.4 }}>Internal reference</span>
+                  {[['bd_incharge', 'BD Incharge'], ['industry_sector', 'Industry / Sector'], ['client_name', 'Client Name']].map(([key, label]) => (
+                    <input key={key} placeholder={label} title={`${label} (internal only)`}
+                      value={activePackage.data?.internal_ref?.[key] || ''}
+                      onChange={e => setActivePackage(prev => ({ ...prev, data: { ...(prev.data || {}), internal_ref: { ...(prev.data?.internal_ref || {}), [key]: e.target.value } } }))}
+                      style={{ fontSize: 13, padding: '4px 8px', border: '1px solid #e2e8f0', borderRadius: 4, width: 150 }} />
+                  ))}
+                </div>
               </div>
-              <button onClick={addFolder} style={{ padding: '6px 12px', background: '#e0e7ff', color: '#4f46e5', border: 'none', borderRadius: 6, cursor: 'pointer', fontWeight: 500, display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+              <button onClick={() => addFolder(null)} style={{ padding: '6px 12px', background: '#e0e7ff', color: '#4f46e5', border: 'none', borderRadius: 6, cursor: 'pointer', fontWeight: 500, display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
                 <Plus size={14} /> New Folder
               </button>
             </div>
             <div style={{ flex: 1, overflowY: 'auto', padding: 24, display: 'flex', flexDirection: 'column', gap: 16 }}>
-              {(activePackage?.data?.folders || []).map(folder => (
-                <div 
-                  key={folder.id} 
-                  onDrop={(e) => handleDrop(e, folder.id)}
-                  onDragOver={handleDragOver}
-                  style={{ background: 'white', border: '1px solid #cbd5e1', borderRadius: 8, overflow: 'hidden', flexShrink: 0 }}
-                >
-                  <div style={{ background: '#f1f5f9', padding: '12px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #e2e8f0' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, color: '#0f172a' }}>
-                      <Folder size={18} color="#f59e0b" /> {folder.name}
-                    </div>
-                    <button onClick={() => removeFolder(folder.id)} style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer' }}><X size={16} /></button>
-                  </div>
-                  <div style={{ padding: 16, minHeight: 60, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {(activePackage?.data?.items || []).filter(i => i.folderId === folder.id).map(item => (
-                      <div key={item.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 6 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
-                          <File size={14} color="#64748b" /> {item.file.name}
-                        </div>
-                        <button onClick={() => removeItem(item.id)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}><X size={14} /></button>
-                      </div>
-                    ))}
-                    {(activePackage?.data?.items || []).filter(i => i.folderId === folder.id).length === 0 && (
-                      <div style={{ fontSize: 13, color: '#94a3b8', fontStyle: 'italic', textAlign: 'center', padding: 10 }}>Drag files here</div>
-                    )}
-                  </div>
-                </div>
-              ))}
+              {childrenOf(null).map(f => renderFolder(f, 0))}
               
               {(activePackage?.data?.folders || []).length === 0 && (
                 <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#64748b' }}>
@@ -355,6 +467,19 @@ export default function Workspace() {
               )}
             </div>
             <div style={{ fontSize: 14, color: '#64748b', marginBottom: 16 }}>Client: <span style={{ fontWeight: 600, color: '#333' }}>{pkg.client}</span></div>
+            {(() => {
+              const ref = pkg.data?.internal_ref || {}
+              const rows = [['BD Incharge', ref.bd_incharge], ['Industry / Sector', ref.industry_sector], ['Client Name', ref.client_name]].filter(r => r[1])
+              if (!rows.length) return null
+              return (
+                <div style={{ fontSize: 13, background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 6, padding: '8px 10px', marginBottom: 16, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  <div style={{ fontSize: 11, fontWeight: 600, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: 0.4 }}>Internal reference</div>
+                  {rows.map(([k, v]) => (
+                    <div key={k} style={{ color: '#64748b' }}>{k}: <span style={{ fontWeight: 600, color: '#334155' }}>{v}</span></div>
+                  ))}
+                </div>
+              )
+            })()}
             
             {pkg.updated_at && (
               <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 16 }}>
@@ -368,10 +493,19 @@ export default function Workspace() {
               </a>
             )}
 
-            <div style={{ marginTop: 'auto', paddingTop: 16, borderTop: '1px solid #f1f5f9', display: 'flex', justifyContent: 'flex-end' }}>
-              <button onClick={() => setActivePackage(pkg)} style={{ background: 'none', border: 'none', color: '#dc2626', fontSize: 14, fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
+            <div style={{ marginTop: 'auto', paddingTop: 16, borderTop: '1px solid #f1f5f9', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <button onClick={() => deletePackage(pkg)} title="Delete this workspace" style={{ background: 'none', border: 'none', color: '#94a3b8', fontSize: 14, fontWeight: 500, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}
+                onMouseEnter={e => { e.currentTarget.style.color = '#dc2626' }} onMouseLeave={e => { e.currentTarget.style.color = '#94a3b8' }}>
+                <Trash2 size={14} /> Delete
+              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+                <button onClick={() => downloadZip(pkg)} disabled={zipping === pkg.id} title="Download as ZIP" style={{ background: 'none', border: 'none', color: '#475569', fontSize: 14, fontWeight: 500, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <Download size={14} /> {zipping === pkg.id ? 'Preparing…' : 'ZIP'}
+                </button>
+                <button onClick={() => setActivePackage(pkg)} style={{ background: 'none', border: 'none', color: '#dc2626', fontSize: 14, fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
                 <Edit size={14} /> Open Workspace
               </button>
+              </div>
             </div>
           </div>
         ))}

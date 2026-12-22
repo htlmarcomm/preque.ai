@@ -83,27 +83,62 @@ def get_default_drive_id(token, site_id):
         return data['value'][0]['id']
     raise ValueError("No document library found in the SharePoint site.")
 
+import re as _re
+
+_BAD_SP_CHARS = _re.compile(r'[\\/:*?"<>|#%]+')
+
+
+def sp_name(name: str, fallback: str = "File") -> str:
+    """A file / folder name SharePoint accepts (no \\ / : * ? " < > | # %, no trailing dot or space)."""
+    s = _re.sub(r"\s+", " ", _BAD_SP_CHARS.sub(" ", str(name or ""))).strip(" .")
+    return s[:200] or fallback
+
+
+def _q(path: str) -> str:
+    """URL-encode each part of a drive path, so names with spaces, '&', '#' ... reach Graph intact."""
+    return "/".join(urllib.parse.quote(p, safe="") for p in str(path or "").split("/") if p)
+
+
 def upload_file_to_drive(token, drive_id, folder_path, filename, file_path, base_item_id=None):
     headers = {'Authorization': f'Bearer {token}', 'Content-Type': 'application/octet-stream'}
     if folder_path and folder_path.lower().startswith("shared documents"):
         folder_path = folder_path[len("shared documents"):].strip("/")
     
+    target = _q(f"{folder_path}/{filename}" if folder_path else filename)
     if base_item_id:
-        if folder_path:
-            upload_url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/items/{base_item_id}:/{folder_path}/{filename}:/content"
-        else:
-            upload_url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/items/{base_item_id}:/{filename}:/content"
+        upload_url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/items/{base_item_id}:/{target}:/content"
     else:
-        if folder_path:
-            upload_url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/root:/{folder_path}/{filename}:/content"
-        else:
-            upload_url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/root:/{filename}:/content"
-        
+        upload_url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/root:/{target}:/content"
+
+    size = os.path.getsize(file_path)
+    if size > 4 * 1024 * 1024:
+        return _upload_large(token, upload_url.rsplit(":/content", 1)[0] + ":/createUploadSession", file_path, size, filename)
     with open(file_path, 'rb') as f:
-        res = requests.put(upload_url, headers=headers, data=f)
+        res = requests.put(upload_url, headers=headers, data=f, timeout=300)
     if res.status_code not in [200, 201]:
         raise ValueError(f"Failed to upload {filename}. Details: {res.text}")
     return res.json().get('webUrl')
+
+def _upload_large(token, session_url, file_path, size, filename):
+    """Files over 4 MB go up in pieces through an upload session (a single PUT refuses them)."""
+    res = requests.post(session_url, headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+                        json={"item": {"@microsoft.graph.conflictBehavior": "replace"}}, timeout=60)
+    if res.status_code not in (200, 201):
+        raise ValueError(f"Failed to upload {filename}. Details: {res.text[:300]}")
+    up = res.json()["uploadUrl"]
+    chunk = 5 * 320 * 1024 * 2                      # 3.125 MB, a multiple of 320 KB as Graph asks
+    with open(file_path, "rb") as f:
+        start = 0
+        while start < size:
+            data = f.read(chunk)
+            end = start + len(data) - 1
+            r = requests.put(up, headers={"Content-Length": str(len(data)), "Content-Range": f"bytes {start}-{end}/{size}"},
+                             data=data, timeout=300)
+            if r.status_code not in (200, 201, 202):
+                raise ValueError(f"Failed to upload {filename}. Details: {r.text[:300]}")
+            start = end + 1
+    return r.json().get("webUrl") if r.status_code in (200, 201) else None
+
 
 def create_folder_in_drive(token, drive_id, parent_path, folder_name, base_item_id=None):
     headers = {
@@ -117,16 +152,18 @@ def create_folder_in_drive(token, drive_id, parent_path, folder_name, base_item_
     }
     if base_item_id:
         if parent_path:
-            url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/items/{base_item_id}:/{parent_path}:/children"
+            url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/items/{base_item_id}:/{_q(parent_path)}:/children"
         else:
             url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/items/{base_item_id}/children"
     else:
         if parent_path:
-            url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/root:/{parent_path}:/children"
+            url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/root:/{_q(parent_path)}:/children"
         else:
             url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/root/children"
             
-    requests.post(url, headers=headers, json=payload)
+    res = requests.post(url, headers=headers, json=payload, timeout=60)
+    if res.status_code not in (200, 201, 409):        # 409: the folder is already there
+        print(f"[SharePoint] Could not create folder '{folder_name}' in '{parent_path}': {res.status_code} {res.text[:200]}")
 
 def export_workspace_to_sharepoint(target_url: str, package_data: dict, package_name: str, db):
     token = get_graph_token()
@@ -140,7 +177,8 @@ def export_workspace_to_sharepoint(target_url: str, package_data: dict, package_
         site_id = get_site_id(token, hostname, site_path)
         drive_id = get_default_drive_id(token, site_id)
     
-    folder_map = {f['id']: f for f in package_data.get('folders', [])}
+    folder_map = {f['id']: dict(f, name=sp_name(f.get('name'), "Folder")) for f in package_data.get('folders', [])}
+    package_name = sp_name(package_name, "Workspace")
     
     def get_relative_folder_path(folder_id):
         if folder_id not in folder_map:
@@ -176,6 +214,7 @@ def export_workspace_to_sharepoint(target_url: str, package_data: dict, package_
     folders_with_depth.sort(key=lambda x: x[0])
     
     for depth, f, rel in folders_with_depth:
+        f = folder_map.get(f['id'], f)
         if not rel: continue
         parts = rel.split('/')
         folder_name = parts[-1]
@@ -192,7 +231,10 @@ def export_workspace_to_sharepoint(target_url: str, package_data: dict, package_
         create_folder_in_drive(token, drive_id, parent_path, folder_name, base_item_id)
             
     from models.database import ProjectFile
-    
+    from routers.project_files import FILES_DIR
+    backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    failed, uploaded = [], 0
     for item in package_data.get('items', []):
         file_info = item.get('file', {})
         if not file_info.get('id'):
@@ -203,16 +245,29 @@ def export_workspace_to_sharepoint(target_url: str, package_data: dict, package_
             continue
             
         full_folder_path = get_full_folder_path(item.get('folderId'))
-        file_path = os.path.join("uploads/project_files", pf.filename)
-        
+        file_path = os.path.join(FILES_DIR, pf.filename)
+        if not os.path.exists(file_path):               # the backend may run from another folder
+            file_path = os.path.join(backend_dir, FILES_DIR, pf.filename)
+
         # Ensure filename retains extension
-        upload_name = pf.name
-        if "." not in upload_name and "." in pf.filename:
-            upload_name += os.path.splitext(pf.filename)[1]
-            
-        if os.path.exists(file_path):
+        ext = os.path.splitext(pf.filename)[1]
+        upload_name = sp_name(pf.name or os.path.splitext(pf.filename)[0])
+        if ext and not upload_name.lower().endswith(ext.lower()):
+            upload_name += ext
+
+        if not os.path.exists(file_path):
+            failed.append(f"{pf.name} (file not found on the server)")
+            continue
+        try:
             upload_file_to_drive(token, drive_id, full_folder_path, upload_name, file_path, base_item_id)
-            
+            uploaded += 1
+        except Exception as e:                           # one bad file doesn't stop the rest
+            print(f"[SharePoint] {e}")
+            failed.append(pf.name)
+
+    if failed and not uploaded:
+        raise ValueError("None of the documents could be uploaded: " + ", ".join(failed[:10]))
+    export_workspace_to_sharepoint.last_failed = failed
     return target_url
 
 def import_workspace_from_sharepoint(target_url: str, db):

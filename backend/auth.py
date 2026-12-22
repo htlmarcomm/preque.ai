@@ -5,7 +5,7 @@ import hashlib
 import secrets
 import threading
 import jwt
-from fastapi import Header, HTTPException, Request
+from fastapi import Depends, Header, HTTPException, Request
 
 # ── Real per-user login ─────────────────────────────────────────────────────
 # Replaces the old single-shared-secret model (a static API_ACCESS_KEY baked
@@ -112,4 +112,46 @@ def require_user(authorization: str = Header(default=None)):
         raise HTTPException(401, "Session expired, please log in again.")
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Invalid session token.")
-    return {"user_id": int(payload["sub"]), "username": payload["username"]}
+    # The role is read from the database on every request (not from the token), so a role change or
+    # a removed user takes effect at once, not when the 24h token runs out.
+    from models.database import SessionLocal, User
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == int(payload["sub"])).first()
+        if not user:
+            raise HTTPException(401, "This account no longer exists.")
+        return {"user_id": user.id, "username": user.username, "role": user.role or "user"}
+    finally:
+        db.close()
+
+
+def is_admin(current_user: dict) -> bool:
+    return (current_user or {}).get("role") == "admin"
+
+
+def require_admin(current_user: dict = Depends(require_user)):
+    """Only admins: managing users."""
+    if not is_admin(current_user):
+        raise HTTPException(403, "Only an admin can do this.")
+    return current_user
+
+
+# Master data (Company Data, File Cabinet, Subcontractors, Project History, Unified Projects,
+# Documents): everyone can read it, only admins can add, change or delete it.
+# POST routes that only read or export (no change to master data) stay open to everyone.
+READ_ONLY_POSTS = (
+    "/api/company/project-references/export",
+    "/api/unified-projects/export",
+    "/api/unified-projects/select",            # picking projects for a deck is per-use, not master data
+    "/api/unified-projects/clear-selection",
+)
+
+
+def master_data_guard(request: Request, current_user: dict = Depends(require_user)):
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return current_user
+    if request.url.path.rstrip("/") in READ_ONLY_POSTS:
+        return current_user
+    if not is_admin(current_user):
+        raise HTTPException(403, "Only an admin can change master data. You can view it and use it in PQs.")
+    return current_user

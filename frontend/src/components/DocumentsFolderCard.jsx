@@ -1,9 +1,18 @@
+import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { FolderOpen, AlertTriangle, ArrowRight } from 'lucide-react'
+import { FolderOpen, AlertTriangle, ArrowRight, Download } from 'lucide-react'
+import { workspaceApi } from '../lib/api'
 
 // Shown after a form is filled: every field answered "Attached" has its documents gathered into a
 // Draft Workspace folder for the user to review before sending.
 export default function DocumentsFolderCard({ info }) {
+  const [zipping, setZipping] = useState(false)
+  const downloadZip = async () => {
+    setZipping(true)
+    try { await workspaceApi.downloadZip(info.package_id, info.name) }
+    catch (e) { alert(e.message || 'Could not download the ZIP.') }
+    finally { setZipping(false) }
+  }
   if (!info || (!info.package_id && !(info.missing || []).length)) return null
   const folders = (info.kinds || []).filter((k) => k.files > 0)
   return (
@@ -35,9 +44,15 @@ export default function DocumentsFolderCard({ info }) {
           </div>
         </div>
         {info.package_id && (
-          <Link to={`/workspaces?pkg=${info.package_id}`} className="btn-primary text-sm shrink-0">
-            Open folder <ArrowRight size={14} />
-          </Link>
+          <div className="flex items-center gap-2 shrink-0">
+            <button onClick={downloadZip} disabled={zipping}
+              className="px-3 py-2 rounded-lg text-sm font-medium border border-gray-200 bg-white hover:bg-gray-50 text-gray-700 flex items-center gap-1.5 disabled:opacity-60">
+              <Download size={14} /> {zipping ? 'Preparing…' : 'Download ZIP'}
+            </button>
+            <Link to={`/workspaces?pkg=${info.package_id}`} className="btn-primary text-sm">
+              Open folder <ArrowRight size={14} />
+            </Link>
+          </div>
         )}
       </div>
       {(info.missing || []).length > 0 && (
